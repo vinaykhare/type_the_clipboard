@@ -38,6 +38,16 @@ void main() {
       expect(binding.display, 'Ctrl + F5');
     });
 
+    test('parses the abort-typing default', () {
+      // The abort hotkey must be bindable: it is the only way out of an
+      // approve that is typing while Typecraft is hidden.
+      final binding = HotkeyBinding.parse('ctrl+alt+escape');
+      expect(binding, isNotNull);
+      expect(binding!.key, 'escape');
+      expect(binding.canonical, 'ctrl+alt+escape');
+      expect(binding.display, 'Ctrl + Alt + Esc');
+    });
+
     test('rejects null and empty values', () {
       expect(HotkeyBinding.parse(null), isNull);
       expect(HotkeyBinding.parse(''), isNull);
@@ -82,11 +92,12 @@ void main() {
     });
   });
 
-  test('the three defaults are mutually distinct', () {
+  test('the four defaults are mutually distinct', () {
     const defaults = [
       'ctrl+alt+space',
       'ctrl+alt+k',
       'ctrl+alt+t',
+      'ctrl+alt+escape',
     ];
     final bindings = defaults.map(HotkeyBinding.parse).toList();
     expect(bindings.every((b) => b != null), isTrue);

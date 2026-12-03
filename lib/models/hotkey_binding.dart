@@ -38,6 +38,7 @@ class HotkeyBinding {
     'space': PhysicalKeyboardKey.space,
     'enter': PhysicalKeyboardKey.enter,
     'tab': PhysicalKeyboardKey.tab,
+    'escape': PhysicalKeyboardKey.escape,
     'backquote': PhysicalKeyboardKey.backquote,
     'minus': PhysicalKeyboardKey.minus,
     'equal': PhysicalKeyboardKey.equal,
@@ -72,6 +73,7 @@ class HotkeyBinding {
     if (key == 'space') return 'Space';
     if (key == 'enter') return 'Enter';
     if (key == 'tab') return 'Tab';
+    if (key == 'escape') return 'Esc';
     return key.toUpperCase();
   }
 
@@ -103,6 +105,33 @@ class HotkeyBinding {
     return HotkeyBinding(modifiers: modifiers, key: key);
   }
 
+  /// The Win32 virtual-key code for [key], for low-level hook matching.
+  ///
+  /// `TypingGuard` compares against this so the abort combination can be
+  /// recognised without going through the hook chain.
+  int get virtualKey => switch (key) {
+        'space' => 0x20,
+        'enter' => 0x0D,
+        'tab' => 0x09,
+        'escape' => 0x1B,
+        'backquote' => 0xC0,
+        'minus' => 0xBD,
+        'equal' => 0xBB,
+        'bracketleft' => 0xDB,
+        'bracketright' => 0xDD,
+        'backslash' => 0xDC,
+        'semicolon' => 0xBA,
+        'quote' => 0xDE,
+        'comma' => 0xBC,
+        'period' => 0xBE,
+        'slash' => 0xBF,
+        _ when key.startsWith('digit') =>
+          0x30 + int.parse(key.substring(5)),
+        _ when key.startsWith('f') && key.length > 1 =>
+          0x70 + int.parse(key.substring(1)) - 1,
+        _ => key.toUpperCase().codeUnitAt(0),
+      };
+
   /// Builds the `hotkey_manager` [HotKey] for this binding.
   HotKey toHotKey() {
     return HotKey(
@@ -117,9 +146,32 @@ class HotkeyBinding {
     );
   }
 
+  /// Combinations Windows claims before any low-level hook sees them.
+  ///
+  /// Verified on this machine: `RegisterHotKey` refuses `ctrl+escape` and
+  /// `ctrl+shift+escape`. Using one as a hotkey does not merely fail — the
+  /// keys reach the focused application instead, which is how an "abort"
+  /// ended up typing into Notepad++ and opening its Save-As dialog.
+  static const Set<String> _reserved = {
+    'ctrl+escape',
+    'ctrl+shift+escape',
+    'meta+escape',
+    'meta+l',
+    'meta+d',
+    'meta+tab',
+  };
+
+  /// The first binding in [bindings] that Windows reserves, if any.
+  static String? reservedCombinations(Iterable<HotkeyBinding?> bindings) {
+    for (final binding in bindings) {
+      if (binding == null) continue;
+      if (_reserved.contains(binding.canonical)) return binding.display;
+    }
+    return null;
+  }
+
   /// True when both bindings use the same modifier set and key.
-  bool conflictsWith(HotkeyBinding? other) {
-    if (other == null) return false;
+  bool conflictsWith(HotkeyBinding? other) {    if (other == null) return false;
     return key == other.key && modifiers.length == other.modifiers.length &&
         modifiers.containsAll(other.modifiers);
   }

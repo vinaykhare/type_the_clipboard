@@ -43,11 +43,13 @@ class AutoTypeExecutor {
       typed = true;
 
       // Stop as soon as the target window loses focus so credentials never
-      // spill into another window.
+      // spill into another window. Uses the same strict check as
+      // [TargetTypewriter]: another window of the same process must not count
+      // as still being the target.
       bool stillTargeted() =>
           targetHwnd == null ||
           targetHwnd == 0 ||
-          InputSimulator.isFocused(targetHwnd);
+          InputSimulator.isFocusTarget(targetHwnd);
 
       final buffer = StringBuffer();
       var i = 0;

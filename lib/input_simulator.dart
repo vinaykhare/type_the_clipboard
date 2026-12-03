@@ -34,6 +34,7 @@ class InputSimulator {
     String text, {
     int delayMs = 12,
     bool chatMode = false,
+    int newlineDelayMs = 0,
     bool Function()? shouldContinue,
   }) async {
     _releaseModifiers();
@@ -63,8 +64,17 @@ class InputSimulator {
         } else {
           _sendEnter();
         }
-        // Stabilization delay allowing the target window to process the newline
-        await Future.delayed(const Duration(milliseconds: 40));
+        // A fixed 40 ms was not enough over a remote session: the guest has
+        // not finished creating the new line, so the first characters of the
+        // next line landed in the old buffer and were overwritten. Losses
+        // clustered at line starts ("i" / " m" missing), hit-or-miss between
+        // attempts, and only over Citrix — the signature of a race, not a
+        // bad keystroke. The pause grows with [newlineDelayMs], which callers
+        // set higher for remote targets.
+        await Future.delayed(
+          Duration(milliseconds: 40 + newlineDelayMs),
+        );
+        if (shouldContinue != null && !shouldContinue()) return;
       }
     }
   }
@@ -215,7 +225,15 @@ class InputSimulator {
   /// virtual keys/scancodes for the user's active layout.
   static int get _keyboardLayout => GetKeyboardLayout(0);
 
-  /// Sends Enter via atomic KeyDown + KeyUp (wScan = 0 prevents IME swallowing)
+  /// Sends Enter via atomic KeyDown + KeyUp.
+  ///
+  /// **Reverted to `wScan = 0`.** Supplying a scancode here was a change made
+  /// on the theory that remote sessions need one for every key — but `_sendChar`
+  /// needs scancodes for *characters*, and Enter is delivered correctly with
+  /// only `wVk`. The change fixed nothing locally and produced missing or
+  /// misplaced line breaks inside Citrix (the guest re-interprets a synthetic
+  /// scancode for Return differently). `_sendShiftEnter`, which never set a
+  /// scancode, kept working throughout.
   static void _sendEnter() {
     final pInputs = calloc<INPUT>(2);
 
@@ -353,6 +371,23 @@ class InputSimulator {
     if (GetAncestor(fg, GA_ROOTOWNER) == hwnd) return true;
     // Same-process sibling windows (remote-desktop secure prompts, etc.).
     return _sameProcess(fg, hwnd);
+  }
+
+  /// Whether [hwnd] is focused for the purpose of **typing into it**.
+  ///
+  /// Stricter than [isFocused]: while an approval is typing, another window of
+  /// the *same process* must not count as the target. Notepad++ with two
+  /// windows open, or a browser with several, would otherwise keep the check
+  /// passing after the user clicked elsewhere and the text would continue into
+  /// the wrong window — which is exactly what happened.
+  static bool isFocusTarget(int hwnd) {
+    if (hwnd == 0) return false;
+    final fg = GetForegroundWindow();
+    if (fg == 0) return false;
+    if (fg == hwnd) return true;
+    final root = GetAncestor(fg, GA_ROOT);
+    if (root == hwnd) return true;
+    return GetAncestor(fg, GA_ROOTOWNER) == hwnd;
   }
 
   /// Whether both windows belong to the same process id.
@@ -518,9 +553,15 @@ class InputSimulator {
 
   /// Best-effort check for selected text in the foreground window.
   ///
-  /// Works for every app that supports UI Automation text patterns (Word,
-  /// Notepad, browsers, WPF/Win32 edit controls). Returns `false` when the
-  /// information is unavailable, so callers should treat it as a hint only.
+  /// The selection lives in a *descendant* element, never on the window
+  /// itself: Word's document body is a `Document` child of the `OpusApp`
+  /// window, and an edit control is a sibling of the frame. Querying the
+  /// window directly therefore always reported "no selection". This walks the
+  /// whole subtree instead and also accepts `ValuePattern` for plain edit
+  /// controls, whose `TextPattern` is often unsupported.
+  ///
+  /// Returns `false` when the information is unavailable, so callers should
+  /// treat it as a hint only.
   static Future<bool> hasSelectedText(int hwnd) async {
     if (hwnd == 0 || !Platform.isWindows) return false;
     final script =
@@ -528,13 +569,27 @@ class InputSimulator {
         'Add-Type -AssemblyName UIAutomationTypes;'
         '\$hwnd = [IntPtr][long]$hwnd;'
         'try {'
-        r'  $el = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd);'
-        '  if (\$null -eq \$el) { "false"; exit }'
-        r'  $pattern = $null;'
-        r'  if ($el.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$pattern)) {'
-        r'    $ranges = $pattern.GetSelection();'
-        r'    if ($ranges.Count -gt 0 -and $ranges[0].GetText(-1).Trim().Length -gt 0) {'
-        '      "true"; exit'
+        r'  $root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd);'
+        '  if (\$null -eq \$root) { "false"; exit }'
+        r'  $all = $root.FindAll('
+        r'    [System.Windows.Automation.TreeScope]::Descendants,'
+        r'    [System.Windows.Automation.Condition]::TrueCondition);'
+        r'  foreach ($e in $all) {'
+        r'    $tp = $null;'
+        r'    if ($e.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$tp)) {'
+        r'      $ranges = $tp.GetSelection();'
+        r'      if ($ranges.Count -gt 0 -and $ranges[0].GetText(-1).Trim().Length -gt 0) {'
+        '        "true"; exit'
+        '      }'
+        '    }'
+        r'    $vp = $null;'
+        r'    if ($e.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {'
+        r'      if ($vp.Current.IsReadOnly -eq $false -and $vp.Current.Value.Trim().Length -gt 0) {'
+        r'        $sel = $null;'
+        r'        if ($e.TryGetCurrentPattern([System.Windows.Automation.SelectionPattern]::Pattern, [ref]$sel)) {'
+        r'          if ($sel.Current.GetSelection().Length -gt 0) { "true"; exit }'
+        '        }'
+        '      }'
         '    }'
         '  }'
         '} catch { }'
@@ -544,7 +599,7 @@ class InputSimulator {
         'powershell',
         ['-NoProfile', '-NonInteractive', '-Command', script],
         stdoutEncoding: utf8,
-      ).timeout(const Duration(seconds: 6));
+      ).timeout(const Duration(seconds: 15));
       return result.stdout.toString().trim().toLowerCase() == 'true';
     } catch (e) {
       debugPrint('[InputSimulator] hasSelectedText failed: $e');

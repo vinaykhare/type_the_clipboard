@@ -1,8 +1,6 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
-import 'package:window_manager/window_manager.dart';
-
 import 'package:type_the_clipboard/core/file_dialog.dart';
 import 'package:type_the_clipboard/models/hotkey_binding.dart';
 import 'package:type_the_clipboard/models/llm_provider.dart';
@@ -10,6 +8,7 @@ import 'package:type_the_clipboard/services/import_csv.dart';
 import 'package:type_the_clipboard/services/keepass_service.dart';
 import 'package:type_the_clipboard/services/llm_service.dart';
 import 'package:type_the_clipboard/services/settings_service.dart';
+import 'package:type_the_clipboard/services/text_extractor.dart';
 import 'package:type_the_clipboard/startup_helper.dart';
 
 class SettingsView extends StatefulWidget {
@@ -38,6 +37,7 @@ class _SettingsViewState extends State<SettingsView> {
   late final TextEditingController _hotkeyShowController;
   late final TextEditingController _hotkeyCredentialsController;
   late final TextEditingController _hotkeyOtpController;
+  late final TextEditingController _hotkeyClipboardController;
 
   bool _obscureSecret = true;
   bool _obscurePassword = true;
@@ -45,6 +45,8 @@ class _SettingsViewState extends State<SettingsView> {
   bool _captureScreenshot = false;
   bool _screenshotAsImage = false;
   bool _autoCapture = true;
+  bool _pasteLongResults = true;
+  CaptureMode _captureMode = CaptureMode.auto;
   bool _autoStart = false;
   String? _hotkeyError;
   /// Set when Create database / Test Connection is pressed with an empty
@@ -79,6 +81,10 @@ class _SettingsViewState extends State<SettingsView> {
     _hotkeyCredentialsController =
         TextEditingController(text: s.hotkeyCredentials);
     _hotkeyOtpController = TextEditingController(text: s.hotkeyOtp);
+    _hotkeyClipboardController =
+        TextEditingController(text: s.hotkeyClipboard);
+    _captureMode = CaptureMode.fromKey(s.aiCaptureMode);
+    _pasteLongResults = s.aiPasteLongResults;
     // The registry, not the settings file, is the source of truth here.
     StartupHelper.isAutoStartEnabled().then((enabled) {
       if (mounted) setState(() => _autoStart = enabled);
@@ -98,6 +104,7 @@ class _SettingsViewState extends State<SettingsView> {
     _hotkeyShowController.dispose();
     _hotkeyCredentialsController.dispose();
     _hotkeyOtpController.dispose();
+    _hotkeyClipboardController.dispose();
     super.dispose();
   }
 
@@ -130,9 +137,10 @@ class _SettingsViewState extends State<SettingsView> {
     final dbPath = _dbPathController.text.trim();
     if (dbPath.isNotEmpty && !_requirePassword()) return;
     if (dbPath.isNotEmpty) _passwordError = null;
-    // Validate hotkeys: every field must parse and the three must be distinct.
+    // Validate hotkeys: every field must parse and all must be distinct.
     final bindings = <String, HotkeyBinding?>{
       'Show Typecraft': HotkeyBinding.parse(_hotkeyShowController.text),
+      'Show clipboard': HotkeyBinding.parse(_hotkeyClipboardController.text),
       'Show credentials': HotkeyBinding.parse(_hotkeyCredentialsController.text),
       'Type current OTP': HotkeyBinding.parse(_hotkeyOtpController.text),
     };
@@ -157,6 +165,18 @@ class _SettingsViewState extends State<SettingsView> {
       seen[canonical] = entry.key;
     }
 
+    // Some combinations can never work: Windows reserves them (Ctrl+Esc,
+    // Ctrl+Shift+Esc) and a low-level hook is never even called for them, so
+    // the keys go to the target application instead. Reject them here rather
+    // than let the user discover it while text is being typed.
+    final reserved = HotkeyBinding.reservedCombinations(bindings.values);
+    if (reserved != null) {
+      setState(() => _hotkeyError =
+          '$reserved is reserved by Windows and cannot be used as a '
+          'hotkey. Pick something else, e.g. ctrl+alt+a.');
+      return;
+    }
+
     setState(() => _hotkeyError = null);
 
     await widget.settings.save(
@@ -169,10 +189,13 @@ class _SettingsViewState extends State<SettingsView> {
       aiCaptureScreenshot: _captureScreenshot,
       aiScreenshotAsImage: _screenshotAsImage,
       aiAutoCaptureSelection: _autoCapture,
+      aiCaptureMode: _captureMode.key,
+      aiPasteLongResults: _pasteLongResults,
       keepassDbPath: _dbPathController.text.trim(),
       keepassMasterKey: _dbPasswordController.text,
       keepassKeyFilePath: _dbKeyFileController.text.trim(),
       hotkeyShow: bindings['Show Typecraft']!.canonical,
+      hotkeyClipboard: bindings['Show clipboard']!.canonical,
       hotkeyCredentials: bindings['Show credentials']!.canonical,
       hotkeyOtp: bindings['Type current OTP']!.canonical,
     );
@@ -180,15 +203,16 @@ class _SettingsViewState extends State<SettingsView> {
     // Credentials tab reopens with the new path / credentials.
     KeePassService.closeAll();
     widget.onSaved();
-    if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Settings saved'),
-          duration: Duration(seconds: 2),
-        ),
-      );
-    }
-    await windowManager.hide();
+    // Stay open so the confirmation is actually visible. It used to hide on
+    // the next line, which tore the window away before the SnackBar could
+    // paint — the user saw it close with no sign the save had worked.
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text('Settings saved'),
+        duration: Duration(seconds: 2),
+      ),
+    );
   }
 
   /// A master password is mandatory for every KeePass operation, whether the
@@ -602,8 +626,49 @@ class _SettingsViewState extends State<SettingsView> {
     );
   }
 
-  Widget _buildSectionTitle(String title) {
+  /// Capture mode for the AI tab and the global hotkey.
+  Widget _buildCaptureModeField() {
     return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: DropdownButtonFormField<CaptureMode>(
+        initialValue: _captureMode,
+        dropdownColor: const Color(0xFF181825),
+        decoration: InputDecoration(
+          labelText: 'Capture mode',
+          labelStyle: const TextStyle(color: Color(0xFFA6ADC8), fontSize: 11),
+          filled: true,
+          fillColor: const Color(0xFF181825),
+          isDense: true,
+          contentPadding: const EdgeInsets.symmetric(
+            horizontal: 10,
+            vertical: 10,
+          ),
+          border: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(8),
+            borderSide: const BorderSide(color: Color(0xFF45475A)),
+          ),
+          focusedBorder: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(8),
+            borderSide: const BorderSide(color: Color(0xFF89B4FA)),
+          ),
+        ),
+        style: const TextStyle(color: Color(0xFFCDD6F4), fontSize: 12),
+        onChanged: (value) {
+          if (value != null) setState(() => _captureMode = value);
+        },
+        items: CaptureMode.values
+            .map(
+              (mode) => DropdownMenuItem(
+                value: mode,
+                child: Text(mode.label),
+              ),
+            )
+            .toList(),
+      ),
+    );
+  }
+
+  Widget _buildSectionTitle(String title) {    return Padding(
       padding: const EdgeInsets.only(top: 8, bottom: 4),
       child: Text(
         title,
@@ -763,6 +828,8 @@ class _SettingsViewState extends State<SettingsView> {
     switch (label) {
       case 'Show Typecraft':
         return _hotkeyShowController;
+      case 'Show clipboard':
+        return _hotkeyClipboardController;
       case 'Show credentials':
         return _hotkeyCredentialsController;
       default:
@@ -887,9 +954,17 @@ class _SettingsViewState extends State<SettingsView> {
             maxLines: 3,
           ),
           _buildCheckboxRow(
-            'Open AI tab automatically when text is selected',
+            'Read the focused window and run the task when Ctrl+Alt+Space is '
+            'pressed (off = just open the AI tab)',
             _autoCapture,
             (value) => setState(() => _autoCapture = value),
+          ),
+          _buildCaptureModeField(),
+          _buildCheckboxRow(
+            'Paste long results instead of typing them character by character '
+            '(much faster; turn off if pasting is blocked by policy)',
+            _pasteLongResults,
+            (value) => setState(() => _pasteLongResults = value),
           ),
           _buildCheckboxRow(
             'Attach a screenshot of the selected area to AI requests',
@@ -1090,6 +1165,11 @@ class _SettingsViewState extends State<SettingsView> {
             SettingsService.defaultHotkeyShow,
           ),
           _buildHotkeyField(
+            _hotkeyClipboardController,
+            'Show clipboard',
+            SettingsService.defaultHotkeyClipboard,
+          ),
+          _buildHotkeyField(
             _hotkeyCredentialsController,
             'Show credentials',
             SettingsService.defaultHotkeyCredentials,
@@ -1103,6 +1183,13 @@ class _SettingsViewState extends State<SettingsView> {
             'In the Credentials tab: Up/Down to pick an entry, Enter to type '
             'the Auto-Type sequence, "u" for username only, "p" for password '
             'only.',
+            style: TextStyle(color: Color(0xFF9399B2), fontSize: 9),
+          ),
+          const SizedBox(height: 6),
+          const Text(
+            'Typing stops by itself as soon as the target window loses focus. '
+            'There is no separate abort key: a global combination reaches the '
+            'target application and is typed into it.',
             style: TextStyle(color: Color(0xFF9399B2), fontSize: 9),
           ),
           if (_hotkeyError != null)
@@ -1194,10 +1281,13 @@ class _KeePassSettingsOverlay implements SettingsService {
     bool aiCaptureScreenshot = false,
     bool aiScreenshotAsImage = false,
     bool aiAutoCaptureSelection = true,
+    String? aiCaptureMode,
+    bool aiPasteLongResults = true,
     required String keepassDbPath,
     required String keepassMasterKey,
     required String keepassKeyFilePath,
     String? hotkeyShow,
+    String? hotkeyClipboard,
     String? hotkeyCredentials,
     String? hotkeyOtp,
     String? hotkeyPassword,
@@ -1277,10 +1367,13 @@ class _LlmSettingsOverlay implements SettingsService {
     bool aiCaptureScreenshot = false,
     bool aiScreenshotAsImage = false,
     bool aiAutoCaptureSelection = true,
+    String? aiCaptureMode,
+    bool aiPasteLongResults = true,
     required String keepassDbPath,
     required String keepassMasterKey,
     required String keepassKeyFilePath,
     String? hotkeyShow,
+    String? hotkeyClipboard,
     String? hotkeyCredentials,
     String? hotkeyOtp,
     String? hotkeyPassword,

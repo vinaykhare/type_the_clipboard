@@ -34,7 +34,12 @@ flutter test
 - `lib/services/ocr_service.dart` — offline OCR of a screenshot via Windows `Windows.Media.Ocr` (PowerShell `-EncodedCommand` bridge, 15 s timeout, returns `null` on any failure).
 - `lib/services/import_csv.dart` — Chrome / Firefox / Excel password CSV importer (skip only when title **and** username **and** password all match; otherwise `-1`, `-2`, … suffix).
 - `lib/core/file_dialog.dart` — native Open/Save dialogs (`comdlg32`) for `.kdbx`, `.csv` and key files; no `file_picker` dependency.
-- `lib/services/text_extractor.dart` — captures selected/all text from a target window using the clipboard (timeout-guarded, cancellable).
+- `lib/services/text_extractor.dart` — clipboard transport for window text. `CaptureMode` enum (`auto` / `selection` / `window`); `captureFromWindow` (selection first, then select-all), `captureAll`, `captureSelection`. Whatever it copies is **left on the clipboard** (no restore). Timeout-guarded, cancellable.
+- `lib/services/window_text_reader.dart` — `WindowTextReader.read(hwnd, mode:)`, the strategy chain that decides *how* a window is read:
+  1. **UI Automation** (`TextPattern` on a **descendant** Document element — Word returns its whole body, measured 65 000 chars);
+  2. **Office COM** (Word `Content.Text`, Excel every sheet of `UsedRange`), capability-detected per app and cached, never a prerequisite;
+  3. **Clipboard** (`Ctrl+C`, then `Ctrl+A`+`Ctrl+C`) — the universal fallback for Excel without Office, PowerPoint, Notepad++, VS Code, browsers, Citrix.
+  Returns `WindowText { text, method, warning }`; `methodLabel` feeds the status line so the user knows what happened. Cap `maxChars = 100000`.
 - `lib/services/screen_capture_service.dart` — GDI window screenshot, BMP → PNG via `System.Drawing`.
 - `lib/startup_helper.dart` — `StartupHelper.setAutoStart(bool)` / `isAutoStartEnabled` via the `HKCU` `Run` key.
 - `lib/input_simulator.dart` — Win32 `SendInput` helpers (`typeText`, `pressKey`, `copyViaShortcut`, `activateWindow`, `isFocused`, etc.).
@@ -44,9 +49,27 @@ flutter test
 ## Key behaviour
 - Global hotkeys (all **configurable** in Settings, stored as canonical strings
   like `ctrl+alt+space` and parsed by `HotkeyBinding`; defaults below):
-  - `Ctrl + Alt + Space` (`HOTKEY_SHOW`) — show the app. If the focused window has selected
-    text (detected via UI Automation), opens the AI tab, captures the selection
-    and starts the LLM rephrase. Otherwise shows the Clipboard tab.
+  - `Ctrl + Alt + Space` (`HOTKEY_SHOW`) — read the focused window into the
+    AI tab's Source text box and open the tab. **Capture only**: no task is
+    run, nothing is sent to the LLM and nothing is typed into the target —
+    the user picks a task or types a question and presses Run, then approves
+    the result. (An earlier build ran the last task and typed the answer back
+    automatically, which overwrote the focused window and pasted into chat
+    boxes; `captureOnly` is deliberately the whole hotkey path.) With "Read the
+    focused window … when Ctrl+Alt+Space is pressed" (`aiAutoCaptureSelection`)
+    switched off, it only opens the AI tab.
+  - The old behaviour — "capture only if something is selected" — could never
+    fire: `InputSimulator.hasSelectedText` queried `AutomationElement.FromHandle`
+    on the *window*, but the selection lives in a **descendant** element. It now
+    walks `TreeScope::Descendants`, but the hotkey no longer depends on it at
+    all: reading is a strategy chain, so "nothing selected" simply means
+    "read the whole document".
+  - `Ctrl + Alt + Esc` (`HOTKEY_ABORT_TYPING`) — stops an approval that is
+    typing into the target. Necessary because the window is **hidden** while
+    typing, so the Stop button is unreachable and Escape goes to the target.
+    Works because `TypingGuard` only swallows `LLKHF_INJECTED` events; real
+    keypresses reach `CallNextHookEx` and therefore `hotkey_manager`. Changing
+    that condition would silently disable the abort hotkey.
   - `Ctrl + Alt + T` (`HOTKEY_OTP`) — type the current TOTP into the active window.
   - `Ctrl + Alt + K` (`HOTKEY_CREDENTIALS`) — show the Credentials tab with KeePass matches for the active window.
   - `_registerHotkey` falls back to the default when the saved value cannot be
@@ -75,7 +98,22 @@ flutter test
   - Enter or double-click pastes the selected item (`Ctrl+V`).
   - The action icons also allow plain typing and chat-style typing.
 - AI task tab:
-  - Captures the target window's selected text via `Ctrl+C`; if nothing is selected it falls back to `Ctrl+A` + `Ctrl+C`.
+  - Three capture-mode chips at the top — **Auto** (whole document when a
+    strategy can give it, else the selection, else select-all), **Selection**
+    (only what is highlighted; nothing is typed into the window) and **Whole
+    window** (`Ctrl+A` + `Ctrl+C`) — plus the capture button. The chips set a
+    per-session override (`_modeOverride`); Settings holds the persisted
+    default and is only used as the starting point.
+  - Text comes from `WindowTextReader`, not from the clipboard alone, so Word
+    is read whole (beyond the fold) without touching the clipboard. The status
+    line says which strategy produced the text (`Captured N characters from
+    UI Automation` / `… from Office` / `… from clipboard` / `… from selection`).
+  - Reading a window never modifies it: COM paths only touch documents that are
+    already open and never call `Save`/`Open`.
+  - Screenshots are taken with Typecraft **off the screen**. The hotkey path
+    captures before showing the window, and the manual button hides it for the
+    shot (`_captureWith`). Otherwise the app's own panel appears in the
+    bottom-right of every screenshot and hides part of the document.
   - Every clipboard/focus step is timeout-guarded, and the **Stop** button cancels capture, LLM requests and typing.
   - The source text is editable, so text can be typed or pasted instead of captured.
   - Task selection: preset chips (Rephrase, Summarize, Shorten, Bullet points, Formal, Fix grammar)
@@ -104,6 +142,17 @@ flutter test
     **Copy**, and **Keep for reading** (a read-only question needs no typing).
     The two typing buttons only appear when the captured window can take input;
     otherwise only Copy is offered, with a hint to re-open via `Ctrl+Alt+Space`.
+  - **Notepad++ does not receive line breaks** from either typing action, while
+    VS Code, Outlook, Notepad and the chat apps all do. This is a Notepad++
+    quirk, not a defect in the sender: the same `typeText` sequence inserts
+    newlines in every other target tested, and the same Enter arrives in the
+    Citrix copy of Notepad++. Left unresolved deliberately — use Paste, or a
+    different editor, when multi-line output matters.
+  - **Remote sessions get a longer pause after each newline**
+    (`TargetTypewriter.isRemoteTarget` → `newlineDelayMs = 120`). Citrix
+    acknowledges the window before its input pipe accepts keys, so the first
+    characters of a line were overwritten when typing resumed on a fixed 40 ms
+    timer; losses clustered at line starts and varied between attempts.
   - Approval runs inside `TypingGuard`: injected keystrokes are tagged via
     `InputSimulator.injectedTag` and only *foreign* injected input is swallowed, so
     typing aborts if the target never takes focus and a read-only / unfocusable
@@ -158,8 +207,18 @@ flutter test
   - **API Base URL** (not the full endpoint): e.g. `https://api.openai.com/v1`,
     `https://litellm.example.cloud/v1`. The model must be the API model id
     (`kimi-latest`), not the display name shown in dashboards.
-  - "Open AI tab automatically when text is selected" (`aiAutoCaptureSelection`,
-    default on) controls the `Ctrl+Alt+Space` behaviour above.
+  - "Read the focused window and run the task when Ctrl+Alt+Space is pressed"
+    (`aiAutoCaptureSelection`, default on) controls the `Ctrl+Alt+Space`
+    behaviour above.
+  - **Capture mode** dropdown (`aiCaptureMode`, key `AI_CAPTURE_MODE`, default
+    `auto`): `auto` / `selection` / `window`, also switchable per capture with
+    the chips at the top of the AI tab.
+  - "Paste long results instead of typing them character by character"
+    (`aiPasteLongResults`, key `AI_PASTE_LONG_RESULTS`, default **on**).
+    Above 3 000 characters an approval pastes with one `Ctrl+V` instead of
+    typing at 8 ms/char (~7 minutes for 50 000). Turn it off where clipboard
+    pasting is blocked by policy but typing is allowed.
+
   - "Send only the text read from the screenshot" (`aiScreenshotAsImage`,
     key `AI_SCREENSHOT_TEXT_ONLY`, default **off**) drops the image and sends
     only the local OCR text. See the OCR notes under the AI task tab.
@@ -198,5 +257,21 @@ flutter test
 - `PowerShell -EncodedCommand` (base64 UTF-16LE) is the reliable way to run multi-line PowerShell from Dart; `-Command` mangles quoting. `OcrService` and the OCR test both use it.
 - Native tests (`test/keepass_*_test.dart`) need `keepass_flutter_native.dll` in the project root; it is git-ignored and produced by `flutter build windows`.
 - `flutter test` runs the live Windows OCR test in `test/ocr_service_test.dart`; it is skipped off Windows.
+- `test/window_text_reader_test.dart` also runs live: it starts Notepad on a
+  temp file and reads it through `WindowTextReader`. The test runner's isolate
+  throws on plugin channels and is not STA, so the test sets
+  `TextExtractor.usesPluginShortcuts = false`, which routes shortcuts through
+  `SendKeys` and the clipboard through PowerShell (see `test/support/`).
+  Production never takes that path.
+- Outside Flutter, `SetForegroundWindow` is **refused** unless the caller owns
+  the foreground, so the SendKeys fallback attaches the input queues with
+  `AttachThreadInput` first. Without it the keystrokes go nowhere and every
+  capture comes back empty.
+- Measured UIA capability on this machine: Word exposes its whole body
+  (`TextPattern` on the `_WwG` Document child of the `OpusApp` window); Windows
+  11 Notepad, Excel and PowerPoint do not — Excel's 1 188 `DataItem`s carry
+  only cell *addresses* (`A1`, `AA44`) and off-screen rows are absent from the
+  tree entirely. Excel therefore goes through COM (measured: all 200 rows via
+  `UsedRange`, ~7 s) and falls back to the clipboard without Office.
 - DPAPI encryption only works on Windows; the non-Windows fallback is insecure and intended for testing only.
 - MobilePASS automation is intentionally out of scope in this branch.

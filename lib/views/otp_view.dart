@@ -8,6 +8,7 @@ import 'package:window_manager/window_manager.dart';
 import 'package:type_the_clipboard/core/keyboard_navigable.dart';
 import 'package:type_the_clipboard/input_simulator.dart';
 import 'package:type_the_clipboard/services/settings_service.dart';
+import 'package:type_the_clipboard/services/target_typewriter.dart';
 
 /// TOTP-only view. Displays the current code, a countdown, and actions to
 /// type or copy it. Can be driven by keyboard (Enter = type OTP).
@@ -95,10 +96,13 @@ class OtpViewState extends State<OtpView> implements KeyboardNavigableView {
     final hwnd = widget.targetHwnd ?? InputSimulator.getActiveWindow();
     if (hwnd == 0) return;
 
-    await windowManager.hide();
-    InputSimulator.focusWindow(hwnd);
-    await Future.delayed(const Duration(milliseconds: 250));
-    await InputSimulator.typeText(_code, delayMs: 10);
+    // A six-digit code cannot run away, but it goes through the shared writer
+    // so every typing path has the same focus check and abort behaviour.
+    await TargetTypewriter.write(
+      _code,
+      hwnd: hwnd,
+      delayMs: 10,
+    );
   }
 
   Future<void> copyOtp() async {

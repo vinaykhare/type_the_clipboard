@@ -4,6 +4,8 @@ import 'package:window_manager/window_manager.dart';
 
 import 'package:type_the_clipboard/core/keyboard_navigable.dart';
 import 'package:type_the_clipboard/input_simulator.dart';
+import 'package:type_the_clipboard/services/settings_service.dart';
+import 'package:type_the_clipboard/services/target_typewriter.dart';
 
 enum _OutputAction {
   typeStandard,
@@ -19,10 +21,14 @@ class ClipboardView extends StatefulWidget {
   final VoidCallback onClear;
   final int? targetHwnd;
 
+  /// Needed for the long-text paste rule, which is a user setting.
+  final SettingsService settings;
+
   const ClipboardView({
     super.key,
     required this.history,
     required this.onClear,
+    required this.settings,
     this.targetHwnd,
   });
 
@@ -34,6 +40,11 @@ class ClipboardViewState extends State<ClipboardView>
     implements KeyboardNavigableView {
   final TextEditingController _searchController = TextEditingController();
   int _selectedIndex = -1;
+
+  /// True while this tab is typing into the target window.
+  bool _typing = false;
+  bool _cancelTyping = false;
+  String? _status;
   String _filter = '';
 
   List<String> get _filteredHistory {
@@ -93,22 +104,79 @@ class ClipboardViewState extends State<ClipboardView>
     final text = items[index];
     final hwnd = widget.targetHwnd ?? InputSimulator.getActiveWindow();
 
-    await windowManager.hide();
-    if (hwnd != 0) {
-      InputSimulator.focusWindow(hwnd);
-      await Future.delayed(const Duration(milliseconds: 250));
-    }
+    final wantsPaste = action == _OutputAction.instantPaste;
 
-    if (action == _OutputAction.instantPaste) {
+    // Instant paste is a single Ctrl+V and cannot run away, so it keeps the
+    // old behaviour. Typing is the dangerous one: it used to run here with no
+    // guard, no focus check and no abort, so a stray keypress sent the rest of
+    // the text into whatever window took focus (new Chrome tabs, PowerToys).
+    if (wantsPaste) {
+      await windowManager.hide();
+      if (hwnd != 0) {
+        InputSimulator.focusWindow(hwnd);
+        await Future.delayed(const Duration(milliseconds: 250));
+      }
       await Clipboard.setData(ClipboardData(text: text));
       await InputSimulator.pasteViaShortcut();
-    } else {
-      await InputSimulator.typeText(
-        text,
-        delayMs: 10,
-        chatMode: action == _OutputAction.typeChat,
-      );
+      // Close after pasting, which is what the paste button has always done.
+      return;
     }
+
+    if (hwnd == 0) return;
+
+    setState(() {
+      _typing = true;
+      _cancelTyping = false;
+      _status = 'Typing into the target... switching windows stops it.';
+    });
+
+    // Hide while typing, matching the paste behaviour: the window covered the
+    // bottom-right of the target, and an on-screen panel next to text being
+    // typed into another app is just noise. Typing stops on its own when the
+    // target loses focus, so nothing depends on this window being visible.
+    await windowManager.hide();
+
+    final outcome = await TargetTypewriter.write(
+      text,
+      hwnd: hwnd,
+      chatMode: action == _OutputAction.typeChat,
+      delayMs: 10,
+      // The same long-text rule the AI tab follows, including the setting to
+      // disable it where pasting is blocked by policy. Previously the
+      // clipboard tab ignored this entirely and always typed.
+      pasteLong: widget.settings.aiPasteLongResults,
+      cancel: () => _cancelTyping,
+    );
+
+    if (!mounted) return;
+    setState(() {
+      _typing = false;
+      _cancelTyping = false;
+      _status = switch (outcome) {
+        WriteOutcome.done => 'Typed into the target window.',
+        WriteOutcome.cancelled => 'Typing stopped.',
+        WriteOutcome.stoppedEarly =>
+          'Typing stopped: the target window lost focus.',
+        WriteOutcome.noFocus => 'The target window would not take focus.',
+        WriteOutcome.noTarget => 'No target window.',
+        WriteOutcome.failed => 'Could not type. See the debug console.',
+      };
+    });
+    // Both actions end the same way: a successful Type closes the window just
+    // like Paste always has, so the user is not left staring at a panel that
+    // did its job. Failures stay open with the reason.
+    if (outcome == WriteOutcome.done) {
+      await windowManager.hide();
+    } else {
+      await windowManager.show();
+    }
+  }
+
+  /// Stops typing from this tab (called by the global abort hotkey).
+  bool abortTyping() {
+    if (!_typing) return false;
+    _cancelTyping = true;
+    return true;
   }
 
   @override
@@ -130,6 +198,19 @@ class ClipboardViewState extends State<ClipboardView>
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        if (_status != null || _typing)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+            child: Text(
+              _status ?? 'Typing into the target...',
+              style: TextStyle(
+                color: _typing
+                    ? const Color(0xFFF9E2AF)
+                    : const Color(0xFFA6ADC8),
+                fontSize: 10,
+              ),
+            ),
+          ),
         Padding(
           padding: const EdgeInsets.fromLTRB(12, 10, 12, 4),
           child: Row(

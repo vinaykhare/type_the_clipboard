@@ -8,9 +8,11 @@ import 'package:tray_manager/tray_manager.dart';
 import 'package:window_manager/window_manager.dart';
 
 import 'package:type_the_clipboard/core/keyboard_navigable.dart';
+import 'package:type_the_clipboard/core/typing_guard.dart';
 import 'package:type_the_clipboard/input_simulator.dart';
 import 'package:type_the_clipboard/models/hotkey_binding.dart';
 import 'package:type_the_clipboard/services/settings_service.dart';
+import 'package:type_the_clipboard/services/target_typewriter.dart';
 import 'package:type_the_clipboard/views/ai_view.dart';
 import 'package:type_the_clipboard/views/clipboard_view.dart';
 import 'package:type_the_clipboard/views/credentials_view.dart';
@@ -164,20 +166,44 @@ class _AutoTyperHomeState extends State<AutoTyperHome>
         await _showWindow(_credentialsTab);
       },
     );
+
+    // Show the clipboard tab. Nothing is captured: that tab works on copied
+    // entries, not on the focused window.
+    await _registerHotkey(
+      settings.hotkeyClipboard,
+      SettingsService.defaultHotkeyClipboard,
+      (_) async {
+        _captureTarget();
+        await _showWindow(_clipboardTab);
+      },
+    );
+
+    // Typing has no abort key. A global combination is delivered to the target
+    // application — Windows reserves some combinations outright, and a
+    // low-level hook is not reliably first in the chain — so the "abort" was
+    // typed into the document instead of stopping it. Typing now stops when
+    // the target loses focus; see TargetTypewriter.
+    TypingGuard.abortBinding = null;
+    TypingGuard.onAbortPressed = null;
   }
 
   /// Registers [configured] as a global hotkey, falling back to [fallback]
   /// when the saved value is unparseable.
-  Future<void> _registerHotkey(
+  ///
+  /// Returns `true` when a combination was actually registered. Callers must
+  /// not assume success: Windows reserves some combinations outright, and a
+  /// silent failure leaves the app looking like it has a hotkey it does not.
+  Future<bool> _registerHotkey(
     String configured,
     String fallback,
     Future<void> Function(HotKey) handler,
   ) async {
     final binding =
         HotkeyBinding.parse(configured) ?? HotkeyBinding.parse(fallback);
-    if (binding == null) return;
+    if (binding == null) return false;
     try {
       await hotKeyManager.register(binding.toHotKey(), keyDownHandler: handler);
+      return true;
     } catch (e) {
       debugPrint('[Hotkeys] failed to register ${binding.display}: $e');
       // Try the default so the app stays usable after a bad combination
@@ -190,11 +216,13 @@ class _AutoTyperHomeState extends State<AutoTyperHome>
               safe.toHotKey(),
               keyDownHandler: handler,
             );
+            return true;
           } catch (inner) {
             debugPrint('[Hotkeys] fallback failed too: $inner');
           }
         }
       }
+      return false;
     }
   }
 
@@ -216,34 +244,35 @@ class _AutoTyperHomeState extends State<AutoTyperHome>
     await windowManager.focus();
   }
 
-  /// Hotkey entry point: when the target window has selected text, open the
-  /// AI tab with that selection already captured and rephrased. Otherwise
-  /// still open the AI tab, ready to paste or type into.
+  /// Hotkey entry point: opens the AI tab with the focused window already
+  /// read into the Source text box.
+  ///
+  /// Capture only — no task is run and nothing is typed into the target. The
+  /// user picks the task, or asks a question, and presses Run themselves.
+  ///
+  /// The window stays **hidden** while the capture runs: showing it first put
+  /// Typecraft's own panel over the bottom-right of the target, so every
+  /// screenshot photographed the app instead of the document. It is shown
+  /// once the read has finished.
   Future<void> _showClipboardOrCaptureSelection() async {
     final hwnd = _lastTargetHwnd;
-    final hasSelection = widget.settings.aiAutoCaptureSelection &&
-        hwnd != 0 &&
-        await InputSimulator.hasSelectedText(hwnd);
 
-    if (!hasSelection) {
+    if (!widget.settings.aiAutoCaptureSelection || hwnd == 0) {
       await _showWindow(_aiTab);
       return;
     }
 
-    // Show the AI tab first, then drive the capture while the target window
-    // is still the active window.
+    // Select the tab without showing the window, then read the target while
+    // it is still unobstructed.
     setState(() {
       _tabIndex = _aiTab;
       _isExitDialogOpen = false;
     });
-    await windowManager.setAlignment(Alignment.bottomRight);
-    await windowManager.show();
 
     final state = _tabKeys[_aiTab].currentState as AiViewState?;
-    // Screenshot + capture must happen while the target still has focus.
-    await state?.captureAndRun(hwnd, prepareToType: true);
-    await windowManager.show();
-    await windowManager.focus();
+    await state?.captureOnly(hwnd);
+
+    await _showWindow(_aiTab);
   }
 
   Future<void> _reloadCredentials() async {
@@ -268,9 +297,11 @@ class _AutoTyperHomeState extends State<AutoTyperHome>
     final code = state.currentCode;
     if (code.length != 6 || _lastTargetHwnd == 0) return;
 
-    InputSimulator.focusWindow(_lastTargetHwnd);
-    await Future.delayed(const Duration(milliseconds: 250));
-    await InputSimulator.typeText(code, delayMs: 10);
+    await TargetTypewriter.write(
+      code,
+      hwnd: _lastTargetHwnd,
+      delayMs: 10,
+    );
   }
 
   KeyboardNavigableView? _currentNavigableView() {
@@ -530,6 +561,7 @@ class _AutoTyperHomeState extends State<AutoTyperHome>
                               as GlobalKey<ClipboardViewState>,
                           history: _history,
                           onClear: () => setState(() => _history.clear()),
+                          settings: widget.settings,
                           targetHwnd: _lastTargetHwnd,
                         ),
                         OtpView(

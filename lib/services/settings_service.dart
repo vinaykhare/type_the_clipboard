@@ -8,6 +8,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:win32/win32.dart';
 
 import 'package:type_the_clipboard/models/llm_provider.dart';
+import 'package:type_the_clipboard/services/text_extractor.dart';
 
 /// Persists user-editable configuration in SharedPreferences,
 /// using `.env` values as defaults when no user override exists.
@@ -24,6 +25,13 @@ class SettingsService {
   /// Windows OCR is used.
   static const String _keyAiScreenshotAsImage = 'AI_SCREENSHOT_TEXT_ONLY';
   static const String _keyAiAutoCapture = 'AI_AUTO_CAPTURE_SELECTION';
+
+  /// How the AI tab reads the focused window: `auto`, `selection` or `window`.
+  static const String _keyAiCaptureMode = 'AI_CAPTURE_MODE';
+
+  /// Whether long results are pasted instead of typed character by character.
+  static const String _keyAiPasteLongResults = 'AI_PASTE_LONG_RESULTS';
+  static const String _keyHotkeyClipboard = 'HOTKEY_CLIPBOARD';
   static const String _keyKeepassDbPath = 'KEEPASS_DB_PATH';
   static const String _keyKeepassMasterKey = 'KEEPASS_MASTER_KEY';
   static const String _keyKeepassKeyFilePath = 'KEEPASS_KEY_FILE_PATH';
@@ -42,6 +50,9 @@ class SettingsService {
   /// `HotkeyBinding.parse`.
   static const String defaultHotkeyShow = 'ctrl+alt+space';
   static const String defaultHotkeyCredentials = 'ctrl+alt+k';
+
+  /// Shows the clipboard tab without capturing anything.
+  static const String defaultHotkeyClipboard = 'ctrl+alt+c';
   static const String defaultHotkeyOtp = 'ctrl+alt+t';
   static const String defaultHotkeyPassword = 'ctrl+alt+shift+a';
 
@@ -106,6 +117,10 @@ class SettingsService {
   String get hotkeyCredentials =>
       _get(_keyHotkeyCredentials, defaultHotkeyCredentials);
 
+  /// Global hotkey that shows the clipboard tab.
+  String get hotkeyClipboard =>
+      _get(_keyHotkeyClipboard, defaultHotkeyClipboard);
+
   /// Global hotkey that types the current OTP.
   String get hotkeyOtp => _get(_keyHotkeyOtp, defaultHotkeyOtp);
 
@@ -151,6 +166,23 @@ class SettingsService {
   bool get aiAutoCaptureSelection =>
       _prefs?.getBool(_keyAiAutoCapture) ?? true;
 
+  /// How the AI tab reads the focused window.
+  ///
+  /// * `auto` — whatever text Typecraft can get, whole document preferred.
+  /// * `selection` — only the highlighted text.
+  /// * `window` — the whole document, ignoring any selection.
+  String get aiCaptureMode =>
+      _prefs?.getString(_keyAiCaptureMode) ?? CaptureMode.auto.key;
+
+  /// Whether an approval longer than the paste threshold is pasted instead of
+  /// typed character by character.
+  ///
+  /// Typing 50 000 characters at 8 ms each takes ~7 minutes, so pasting is the
+  /// default. Some environments block clipboard pasting by policy while still
+  /// allowing typing, hence the switch.
+  bool get aiPasteLongResults =>
+      _prefs?.getBool(_keyAiPasteLongResults) ?? true;
+
   Future<void> save({
     required String secretKey,
     required String llmUrl,
@@ -161,10 +193,13 @@ class SettingsService {
     bool aiCaptureScreenshot = false,
     bool aiScreenshotAsImage = false,
     bool aiAutoCaptureSelection = true,
+    String? aiCaptureMode,
+    bool aiPasteLongResults = true,
     required String keepassDbPath,
     required String keepassMasterKey,
     required String keepassKeyFilePath,
     String? hotkeyShow,
+    String? hotkeyClipboard,
     String? hotkeyCredentials,
     String? hotkeyOtp,
     String? hotkeyPassword,
@@ -184,10 +219,15 @@ class SettingsService {
       _prefs!.setBool(_keyAiScreenshot, aiCaptureScreenshot),
       _prefs!.setBool(_keyAiScreenshotAsImage, aiScreenshotAsImage),
       _prefs!.setBool(_keyAiAutoCapture, aiAutoCaptureSelection),
+      if (aiCaptureMode != null)
+        _prefs!.setString(_keyAiCaptureMode, aiCaptureMode),
+      _prefs!.setBool(_keyAiPasteLongResults, aiPasteLongResults),
       _prefs!.setString(_keyKeepassDbPath, keepassDbPath),
       _prefs!.setString(_keyKeepassKeyFilePath, keepassKeyFilePath),
       _prefs!.setString(_keyKeepassMasterKey, encryptedMasterKey ?? ''),
       if (hotkeyShow != null) _prefs!.setString(_keyHotkeyShow, hotkeyShow),
+      if (hotkeyClipboard != null)
+        _prefs!.setString(_keyHotkeyClipboard, hotkeyClipboard),
       if (hotkeyCredentials != null)
         _prefs!.setString(_keyHotkeyCredentials, hotkeyCredentials),
       if (hotkeyOtp != null) _prefs!.setString(_keyHotkeyOtp, hotkeyOtp),

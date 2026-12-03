@@ -5,13 +5,14 @@ import 'package:flutter/services.dart';
 import 'package:window_manager/window_manager.dart';
 
 import 'package:type_the_clipboard/core/keyboard_navigable.dart';
-import 'package:type_the_clipboard/core/typing_guard.dart';
 import 'package:type_the_clipboard/input_simulator.dart';
 import 'package:type_the_clipboard/services/llm_service.dart';
 import 'package:type_the_clipboard/services/ocr_service.dart';
 import 'package:type_the_clipboard/services/screen_capture_service.dart';
 import 'package:type_the_clipboard/services/settings_service.dart';
 import 'package:type_the_clipboard/services/text_extractor.dart';
+import 'package:type_the_clipboard/services/target_typewriter.dart';
+import 'package:type_the_clipboard/services/window_text_reader.dart';
 
 /// AI rephrase view: capture text (and optionally a screenshot) from the
 /// active window, send it to an LLM, refine it with follow-up remarks, then
@@ -61,6 +62,10 @@ class AiViewState extends State<AiView> implements KeyboardNavigableView {
   /// "follow Settings".
   bool? _sendImageOverride;
 
+  /// Per-capture override of the capture mode. `null` means "follow
+  /// Settings".
+  CaptureMode? _modeOverride;
+
   /// Last task sent, so "Run" can repeat it.
   String? _lastTask;
 
@@ -76,6 +81,14 @@ class AiViewState extends State<AiView> implements KeyboardNavigableView {
   /// True while an approval is typing into the target window.
   bool _typing = false;
   bool _cancelTyping = false;
+
+  /// Above this many characters an approval pastes instead of typing.
+  ///
+  /// 8 ms per character means anything past a few thousand characters takes
+  /// minutes of synthetic keystrokes, during which the user cannot easily
+  /// intervene. Pasting is one keystroke and leaves the clipboard holding the
+  /// result, which is a reasonable place for it.
+  static const int _pasteThreshold = 3000;
 
   @override
   void dispose() {
@@ -120,22 +133,25 @@ class AiViewState extends State<AiView> implements KeyboardNavigableView {
     }
     if (_rephrasedText != null && _rephrasedText!.isNotEmpty) {
       await _approve();
-    } else if (_sourceText != null && _sourceText!.isNotEmpty) {      await _runTask(_currentTask());
+    } else if (_sourceText != null && _sourceText!.isNotEmpty) {
+      await _runTask(_currentTask());
     } else {
-      await captureAndRun(
+      await captureOnly(
         widget.targetHwnd ?? InputSimulator.getActiveWindow(),
       );
     }
   }
 
-  /// Captures the selection of [hwnd] and (if possible) immediately asks the
-  /// LLM to rephrase it. Used by the auto-capture flow when this window is
-  /// not yet the foreground window.
-  Future<void> captureAndRun(int hwnd, {bool prepareToType = false}) async {
-    await _capture(hwnd);
-    if (_sourceText == null || _sourceText!.isEmpty) return;
-    if (prepareToType) await _restoreTargetFocus(hwnd);
-    await _runTask(_currentTask());
+  /// Captures the text of [hwnd] so the AI tab opens ready to use.
+  ///
+  /// This deliberately stops there: it does **not** pick a task, does not send
+  /// anything to the LLM and never types into the target. Reading the window
+  /// is cheap and safe; guessing what the user wants to ask about it is not.
+  /// Previously this ran the last task and typed the answer back, which
+  /// rewrote the focused window (or a chat box) with text the user never
+  /// asked for.
+  Future<void> captureOnly(int hwnd) async {
+    await _captureWith(CaptureMode.auto, hwnd);
   }
 
   /// Task for the primary action: the text in the command box when the user
@@ -144,12 +160,6 @@ class AiViewState extends State<AiView> implements KeyboardNavigableView {
     final typed = _taskController.text.trim();
     if (typed.isNotEmpty) return typed;
     return _lastTask ?? _presets.first.task;
-  }
-
-  Future<void> _restoreTargetFocus(int hwnd) async {
-    if (hwnd == 0) return;
-    InputSimulator.focusWindow(hwnd);
-    await Future<void>.delayed(const Duration(milliseconds: 120));
   }
 
   /// Aborts the running capture or LLM request.
@@ -169,6 +179,14 @@ class AiViewState extends State<AiView> implements KeyboardNavigableView {
   }
 
   Future<void> _capture([int? overrideHwnd]) async {
+    await _captureWith(_captureMode, overrideHwnd);
+  }
+
+  /// Capture mode chosen in this view, falling back to Settings.
+  CaptureMode get _captureMode =>
+      _modeOverride ?? CaptureMode.fromKey(widget.settings.aiCaptureMode);
+
+  Future<void> _captureWith(CaptureMode mode, [int? overrideHwnd]) async {
     final hwnd = overrideHwnd ??
         widget.targetHwnd ??
         InputSimulator.getActiveWindow();
@@ -182,15 +200,28 @@ class AiViewState extends State<AiView> implements KeyboardNavigableView {
     setState(() {
       _isBusy = true;
       _captureToken = token;
-      _status = 'Capturing text...';
+      _status = mode == CaptureMode.selection
+          ? 'Copying the selected text...'
+          : 'Reading the window...';
       _rephrasedText = null;
     });
 
     final captureScreenshot =
         _includeScreenshot || widget.settings.aiCaptureScreenshot;
     if (captureScreenshot) {
-      final shot = await ScreenCaptureService.captureSelectionOrWindow(hwnd);
-      _screenshot = shot?.pngBytes;
+      // Typecraft is on screen while the button is pressed, so it would be
+      // photographed on top of the target. Hide first, then shoot.
+      final wasVisible = await windowManager.isVisible();
+      if (wasVisible) {
+        await windowManager.hide();
+        await Future<void>.delayed(const Duration(milliseconds: 150));
+      }
+      try {
+        final shot = await ScreenCaptureService.captureSelectionOrWindow(hwnd);
+        _screenshot = shot?.pngBytes;
+      } finally {
+        if (wasVisible && mounted) await windowManager.show();
+      }
     } else {
       _screenshot = null;
     }
@@ -204,7 +235,7 @@ class AiViewState extends State<AiView> implements KeyboardNavigableView {
       ocrText = await OcrService.readText(_screenshot!);
     }
 
-    final text = await TextExtractor.captureFromWindow(hwnd, token: token);
+    final read = await WindowTextReader.read(hwnd, token: token, mode: mode);
     _captureToken = null;
 
     if (!mounted) return;
@@ -213,23 +244,28 @@ class AiViewState extends State<AiView> implements KeyboardNavigableView {
       return;
     }
 
+    final text = read.isEmpty ? null : read.text;
+
     // Send the image whenever OCR could not stand in for it: either the user
     // asked for the image, or local OCR found nothing to add.
     if (ocrText == null) _sendImageOverride = true;
 
-    if ((text == null || text.isEmpty) && (ocrText == null)) {
+    if (text == null && ocrText == null) {
       _setSourceText(null);
       setState(() {
         _isBusy = false;
-        _status = 'No text captured. Select text in the target window or type '
-            'it below.';
+        _status = read.warning ??
+            'No text captured. Select text in the target window or type '
+                'it below.';
       });
       return;
     }
 
     _setSourceText(mergeScreenshotText(text, ocrText));
     final capturedLength = text?.length ?? 0;
-    final status = StringBuffer('Captured $capturedLength characters');
+    final status = StringBuffer(
+      'Captured $capturedLength characters from ${read.methodLabel}',
+    );
     if (ocrText != null) {
       status.write(
         ' and read ${ocrText.length} characters from the screenshot',
@@ -273,7 +309,10 @@ class AiViewState extends State<AiView> implements KeyboardNavigableView {
   ///
   /// [refine] sends the previous result plus the follow-up remarks so the
   /// model keeps context between rounds.
-  Future<void> _runTask(String task, {bool refine = false}) async {
+  Future<void> _runTask(
+    String task, {
+    bool refine = false,
+  }) async {
     final source = _sourceText?.trim() ?? '';
     final attachments = (_screenshot != null && _sendScreenshotAsImage)
         ? [LlmAttachment.screenshot(_screenshot!)]
@@ -356,63 +395,147 @@ class AiViewState extends State<AiView> implements KeyboardNavigableView {
     if (text == null || text.isEmpty) return;
     if (_typing) return;
 
-    final hwnd = widget.targetHwnd ?? InputSimulator.getActiveWindow();
+    var hwnd = widget.targetHwnd ?? 0;
+
+    // The stored target was captured when the AI tab opened. Warn only when
+    // some *other* application is in front — Typecraft itself being in front
+    // is the normal case, since that is the app the button was pressed in.
+    if (hwnd == 0) {
+      hwnd = InputSimulator.getActiveWindow();
+    } else {
+      final active = InputSimulator.getActiveWindow();
+      final someoneElseInFront = active != 0 &&
+          active != hwnd &&
+          active != await _ownWindowHandle();
+      if (someoneElseInFront && !await _confirmBackgroundTarget(hwnd)) {
+        return;
+      }
+    }
+
     if (hwnd == 0 || !InputSimulator.isUsableTarget(hwnd)) {
       setState(() => _status =
           'No target window to type into. Use Copy result instead.');
       return;
+
+    }
+
+    // Per-character typing at 8 ms is unusable past a few thousand
+    // characters: a 50 000-character answer would take ~7 minutes, during
+    // which the abort hotkey is the only way out. Long text is pasted with
+    // one Ctrl+V instead.
+    final usePaste = text.length > _pasteThreshold;
+
+    final pasteLong = usePaste && widget.settings.aiPasteLongResults;
+    // Above a few thousand characters, per-character typing at 8 ms takes
+    // minutes, so pasting is the default. It is **not** forced: some
+    // environments block clipboard pasting by policy while allowing typing,
+    // so the user can choose to type instead.
+    final typeSlowly = usePaste && !widget.settings.aiPasteLongResults;
+    if (typeSlowly) {
+      debugPrint('[AiView] typing ${text.length} characters one by one');
     }
 
     setState(() {
       _typing = true;
       _cancelTyping = false;
-      _status = chatMode
-          ? 'Typing into the target in chat mode... (Stop to abort)'
-          : 'Typing into the target window... (Stop to abort)';
+      _status = pasteLong
+          ? 'Pasting ${text.length} characters into the target '
+              '("Paste long results" is ON in Settings).'
+          : typeSlowly
+              ? 'Typing ${text.length} characters one by one '
+                  '("Paste long results" is OFF in Settings).'
+              : (chatMode
+                  ? 'Typing into the target in chat mode...'
+                  : 'Typing into the target window...');
     });
 
+    // Hide for the duration, like the clipboard tab: this window used to sit
+    // over the bottom-right of the target. Typing stops by itself when the
+    // target loses focus, so nothing depends on it being visible.
     await windowManager.hide();
 
-    // Every injected keystroke is swallowed by the guard, so if the target
-    // cannot take focus (read-only, minimised, elevated) nothing is typed
-    // anywhere and the app stays usable.
-    var abortedForFocus = false;
-    await TypingGuard.run(() async {
-      final focused = await InputSimulator.activateWindow(hwnd);
-      if (!focused) {
-        abortedForFocus = true;
-        return;
-      }
-      await InputSimulator.typeText(
-        text,
-        delayMs: 8,
-        chatMode: chatMode,
-        shouldContinue: () {
-          if (_cancelTyping) return false;
-          if (!InputSimulator.isFocused(hwnd)) {
-            abortedForFocus = true;
-            return false;
-          }
-          return true;
-        },
-      );
-    });
+    final outcome = await TargetTypewriter.write(
+      text,
+      hwnd: hwnd,
+      chatMode: chatMode,
+      delayMs: 8,
+      pasteLong: pasteLong,
+      cancel: () => _cancelTyping,
+    );
+
     final wasCancelled = _cancelTyping;
 
     if (!mounted) return;
     setState(() {
       _typing = false;
       _cancelTyping = false;
-      if (abortedForFocus) {
-        _status = 'Error: the target window did not accept input (it may be '
-            'read-only or blocked focus). Nothing was typed.';
-      } else if (wasCancelled) {
-        _status = 'Typing stopped. The result is still available to copy.';
-      } else {
-        _status = 'Text typed into the target window.';
+      switch (outcome) {
+        case WriteOutcome.noFocus:
+          _status = 'Error: the target window did not accept input (it may '
+              'be read-only or blocked focus). Nothing was typed.';
+        case WriteOutcome.stoppedEarly:
+          _status = 'Typing stopped: the target window lost focus.';
+        case WriteOutcome.cancelled:
+        case WriteOutcome.done:
+        case WriteOutcome.noTarget:
+        case WriteOutcome.failed:
+          if (wasCancelled) {
+            _status =
+                'Typing stopped. The result is still available to copy.';
+          } else {
+            _status = 'Text typed into the target window.';
+          }
       }
     });
     await windowManager.show();
+  }
+
+  /// Handle of Typecraft's own window, or 0.
+  ///
+  /// Needed because "the active window is not the target" is only a problem
+  /// when the active window belongs to *another* application. While the AI tab
+  /// is open, Typecraft is the active window and that is expected.
+  Future<int> _ownWindowHandle() async {
+    try {
+      final title = await windowManager.getTitle();
+      return InputSimulator.findWindowByTitle(title);
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  /// Asks before typing into a window that is no longer in the foreground.
+  ///
+  /// Returns `true` when the user confirmed typing into [hwnd] anyway.
+  Future<bool> _confirmBackgroundTarget(int hwnd) async {
+    final title = InputSimulator.getWindowText(hwnd);
+    final answer = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        backgroundColor: const Color(0xFF1E1E2E),
+        title: const Text(
+          'The capture target is not in front',
+          style: TextStyle(color: Color(0xFFCDD6F4), fontSize: 13),
+        ),
+        content: Text(
+          'The text would be typed into:\n\n${title.isEmpty ? '(untitled)' : title}'
+          '\n\nThat window is not the one you are using now. Typing into it '
+          'will bring it to the front.',
+          style: const TextStyle(color: Color(0xFFA6ADC8), fontSize: 11),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('Type there anyway'),
+          ),
+        ],
+      ),
+    );
+    return answer ?? false;
   }
 
   /// Whether the captured target can receive typed text at all.
@@ -439,6 +562,23 @@ class AiViewState extends State<AiView> implements KeyboardNavigableView {
 
   bool _busyOrTyping() => _isBusy || _typing;
 
+  /// Whether a capture, LLM request or approval is running right now.
+  bool get isBusy => _isBusy || _typing;
+
+  /// Whether an approval is currently typing into the target window.
+  bool get isTyping => _typing;
+
+  /// Stops an approval that is typing into the target.
+  ///
+  /// Called from the global abort hotkey, so it must work while Typecraft is
+  /// hidden — which is exactly when typing happens. Returns `true` when there
+  /// was something to stop.
+  bool abortTyping() {
+    if (!_typing) return false;
+    _cancelTyping = true;
+    return true;
+  }
+
   bool _isTypingHint() => _typing;
 
   void _reset() {
@@ -450,6 +590,7 @@ class AiViewState extends State<AiView> implements KeyboardNavigableView {
       _rephrasedText = null;
       _screenshot = null;
       _sendImageOverride = null;
+      _modeOverride = null;
       _status = null;
       _isBusy = false;
     });
@@ -466,41 +607,7 @@ class AiViewState extends State<AiView> implements KeyboardNavigableView {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Row(
-            children: [
-              Expanded(
-                child: ElevatedButton.icon(
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: const Color(0xFF89B4FA),
-                    foregroundColor: const Color(0xFF1E1E2E),
-                    padding: const EdgeInsets.symmetric(vertical: 10),
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(8),
-                    ),
-                  ),
-                  onPressed: _isBusy ? null : () => _capture(),
-                  icon: const Icon(Icons.content_paste_go, size: 16),
-                  label: const Text('Capture selection'),
-                ),
-              ),
-              if (_isBusy) ...[
-                const SizedBox(width: 8),
-                FilledButton.icon(
-                  style: FilledButton.styleFrom(
-                    backgroundColor: const Color(0xFFE78284),
-                    foregroundColor: const Color(0xFF1E1E2E),
-                    padding: const EdgeInsets.symmetric(
-                      vertical: 10,
-                      horizontal: 12,
-                    ),
-                  ),
-                  onPressed: _stop,
-                  icon: const Icon(Icons.stop, size: 16),
-                  label: const Text('Stop'),
-                ),
-              ],
-            ],
-          ),
+          _buildCaptureRow(),
           if (_isBusy) ...[
             const SizedBox(height: 10),
             const LinearProgressIndicator(minHeight: 2),
@@ -706,7 +813,104 @@ class AiViewState extends State<AiView> implements KeyboardNavigableView {
     );
   }
 
-  /// Quick task chips plus a free-text command box.
+  /// Capture-mode chips plus the capture button.
+  ///
+  /// The mode decides *what* is read from the focused window: the
+  /// highlighted text, or the whole document (Word via UI Automation, other
+  /// apps via select-all). It survives until the app restarts, so the last
+  /// choice is remembered in Settings.
+  Widget _buildCaptureRow() {
+    final mode = _captureMode;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            for (final option in CaptureMode.values) ...[
+              Expanded(
+                child: _ModeChip(
+                  label: switch (option) {
+                    CaptureMode.auto => 'Auto',
+                    CaptureMode.selection => 'Selection',
+                    CaptureMode.window => 'Whole window',
+                  },
+                  selected: option == mode,
+                  onTap: _isBusy
+                      ? null
+                      : () => setState(() => _modeOverride = option),
+                ),
+              ),
+              if (option != CaptureMode.values.last) const SizedBox(width: 6),
+            ],
+          ],
+        ),
+        const SizedBox(height: 8),
+        Row(
+          children: [
+            Expanded(
+              child: ElevatedButton.icon(
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFF89B4FA),
+                  foregroundColor: const Color(0xFF1E1E2E),
+                  padding: const EdgeInsets.symmetric(vertical: 10),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                ),
+                onPressed: _isBusy ? null : () => _capture(),
+                icon: const Icon(Icons.content_paste_go, size: 16),
+                label: Text(
+                  mode == CaptureMode.selection
+                      ? 'Capture selection'
+                      : 'Capture window text',
+                ),
+              ),
+            ),
+            if (_isBusy) ...[
+              const SizedBox(width: 8),
+              FilledButton.icon(
+                style: FilledButton.styleFrom(
+                  backgroundColor: const Color(0xFFE78284),
+                  foregroundColor: const Color(0xFF1E1E2E),
+                  padding: const EdgeInsets.symmetric(
+                    vertical: 10,
+                    horizontal: 12,
+                  ),
+                ),
+                onPressed: _stop,
+                icon: const Icon(Icons.stop, size: 16),
+                label: const Text('Stop'),
+              ),
+            ],
+          ],
+        ),
+        const SizedBox(height: 4),
+        Text(
+          switch (mode) {
+            CaptureMode.auto => 'Reads the whole document when it can '
+                '(Word), otherwise the selected text, otherwise select-all.',
+            CaptureMode.selection => 'Copies only the text you highlighted. '
+                'Nothing is typed into the window.',
+            CaptureMode.window => 'Selects everything (Ctrl+A) and copies it, '
+                'so the whole document is used — also beyond the fold.',
+          },
+          style: const TextStyle(color: Color(0xFF585B70), fontSize: 9),
+        ),
+        const SizedBox(height: 2),
+        // Long results go back into the target either way; the user needs to
+        // see which one before pressing Approve, because a paste can be
+        // blocked by policy while typing is allowed.
+        Text(
+          widget.settings.aiPasteLongResults
+              ? 'Long results (>3 000 chars): pasted. Change in Settings.'
+              : 'Long results (>3 000 chars): typed character by character.',
+          style: const TextStyle(color: Color(0xFF6C7086), fontSize: 9),
+        ),
+      ],
+    );
+  }
+
+
   ///
   /// Chips run a preset immediately; anything typed in the box overrides the
   /// presets, so the user can ask for summaries, translations, replies, etc.
@@ -975,4 +1179,46 @@ class AiViewState extends State<AiView> implements KeyboardNavigableView {
 
   @override
   Future<bool> typePassword() async => false;
+}
+
+/// Small pill used to pick the capture mode.
+class _ModeChip extends StatelessWidget {
+  final String label;
+  final bool selected;
+  final VoidCallback? onTap;
+
+  const _ModeChip({
+    required this.label,
+    required this.selected,
+    this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(6),
+      child: Container(
+        padding: const EdgeInsets.symmetric(vertical: 6),
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          color: selected ? const Color(0xFF313244) : const Color(0xFF181825),
+          borderRadius: BorderRadius.circular(6),
+          border: Border.all(
+            color: selected ? const Color(0xFF89B4FA) : const Color(0xFF45475A),
+          ),
+        ),
+        child: Text(
+          label,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(
+            fontSize: 10,
+            color: selected ? const Color(0xFF89B4FA) : const Color(0xFFA6ADC8),
+            fontWeight: selected ? FontWeight.bold : FontWeight.normal,
+          ),
+        ),
+      ),
+    );
+  }
 }
