@@ -1,0 +1,114 @@
+name: build-windows
+
+# Builds and tests the Windows app on a clean machine.
+#
+# The point is not only to produce a download: it proves the project builds
+# somewhere that is not the author's machine, which is where every "works for
+# me" problem hides. The zipped build is uploaded as a workflow artefact so a
+# release can be cut from a build that actually passed.
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 40
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # keepass_flutter compiles a native library through cargokit, so the Rust
+      # toolchain is a hard prerequisite of the first build, not an optional
+      # extra. Pinned to stable for reproducible builds.
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: '.dart_tool/cargokit/build_tool'
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      # The SDK constraint in pubspec.yaml is authoritative; reporting it makes
+      # a version mismatch obvious instead of showing up as a strange analyzer
+      # error twenty steps later.
+      - name: Show toolchain versions
+        run: |
+          flutter --version
+          rustc --version
+          cargo --version
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Analyse
+        run: flutter analyze
+
+      # Some tests are live Windows tests: they open Notepad, read a window,
+      # screenshot it. They skip themselves when the thing they need is absent,
+      # so the suite is safe on a build agent.
+      - name: Test
+        run: flutter test --reporter expanded
+
+      - name: Build Windows release
+        run: flutter build windows --release
+
+      # `typecraft.exe` is 0.1 MB of a 31 MB folder: it needs
+      # flutter_windows.dll and the plugin DLLs beside it, so the unit of
+      # distribution is the folder, never the bare exe.
+      - name: Package
+        shell: pwsh
+        run: |
+          $release = "build\windows\x64\runner\Release"
+          if (-not (Test-Path "$release\typecraft.exe")) {
+            throw "typecraft.exe was not produced in $release"
+          }
+          $version = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { "ci-$env:GITHUB_RUN_NUMBER" }
+          $zip = "typecraft-windows-x64-$version.zip"
+          Compress-Archive -Path "$release\*" -DestinationPath $zip -Force
+          "ZIP=$zip" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          $size = [math]::Round((Get-Item $zip).Length / 1MB, 1)
+          Write-Host "Packaged $zip ($size MB)"
+
+      # Unsigned builds trip SmartScreen for anyone who has not run the app
+      # before. Saying so on the download page is the honest alternative to a
+      # certificate we do not have.
+      - name: Release notes
+        shell: pwsh
+        run: |
+          $label = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { "development build $env:GITHUB_RUN_NUMBER" }
+          @"
+          Typecraft — $label, Windows x64.
+
+          This build is NOT code-signed. Windows SmartScreen may warn that the
+          app is from an unknown publisher; choose "More info" then "Run anyway"
+          only if you downloaded it from this repository's Releases page.
+
+          Unzip the whole folder and run typecraft.exe from inside it. The exe
+          alone will not start: it needs the DLLs that sit beside it.
+          "@ | Out-File -FilePath "RELEASE_NOTES.txt" -Encoding utf8
+
+      - name: Upload artefact
+        uses: actions/upload-artifact@v4
+        with:
+          name: typecraft-windows-x64
+          path: |
+            ${{ env.ZIP }}
+            RELEASE_NOTES.txt
+          if-no-files-found: error
+          retention-days: 30

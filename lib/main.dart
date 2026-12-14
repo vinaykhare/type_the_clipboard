@@ -14,7 +14,20 @@ void main() async {
   ScreenCaptureService.ensureDpiAware();
   await windowManager.ensureInitialized();
   await hotKeyManager.unregisterAll();
-  await dotenv.load();
+  // `.env` is a **developer** convenience and is deliberately not bundled:
+  // a Flutter asset is compiled into the app, so shipping one shipped every
+  // secret in it (TOTP seed, LLM key, MSAuth secret, MobilePASS PIN) to whoever
+  // downloaded the build. A released app starts with empty Settings and the
+  // user fills them in; `SettingsService._env` already falls back to '' when
+  // nothing was loaded.
+  //
+  // Nothing in the app requires it: `KeyNotFoundException` is the normal case
+  // for a downloaded build.
+  try {
+    await dotenv.load();
+  } on Object catch (e) {
+    debugPrint('[main] no bundled .env (expected in a release build): $e');
+  }
 
   final settings = await SettingsService.getInstance();
 
