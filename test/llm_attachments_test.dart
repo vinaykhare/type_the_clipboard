@@ -146,4 +146,65 @@ void main() {
       expect(merged, contains('Different words'));
     });
   });
+
+  // OCR is lossy: `/` becomes `l`, `@` becomes `a`, `0` becomes `O`. An answer
+  // built on such a decoy reads perfectly and is wrong, so the text must be
+  // confirmed before it is sent. The gate is the only thing standing between
+  // an unreviewed guess and a paid request.
+  group('hasUnconfirmedOcr', () {
+    test('ignores ordinary text', () {
+      expect(
+        AiViewState.hasUnconfirmedOcr('just some text', acknowledged: false),
+        isFalse,
+      );
+      expect(AiViewState.hasUnconfirmedOcr(null, acknowledged: false), isFalse);
+    });
+
+    test('blocks Run while OCR text is unconfirmed', () {
+      final merged = AiViewState.mergeScreenshotText('captured', 'ocr');
+      expect(
+        AiViewState.hasUnconfirmedOcr(merged, acknowledged: false),
+        isTrue,
+      );
+    });
+
+    test('allows Run once the user ticks the box', () {
+      final merged = AiViewState.mergeScreenshotText('captured', 'ocr');
+      expect(
+        AiViewState.hasUnconfirmedOcr(merged, acknowledged: true),
+        isFalse,
+      );
+    });
+
+    test('allows Run when the OCR marker was deleted by hand', () {
+      final merged = AiViewState.mergeScreenshotText('captured', 'ocr');
+      final corrected = merged!
+          .replaceAll(AiViewState.ocrMarker, '')
+          .replaceAll('ocr', 'corrected');
+      expect(
+        AiViewState.hasUnconfirmedOcr(corrected, acknowledged: false),
+        isFalse,
+      );
+    });
+
+    // The checkbox threw its own tick away: `onChanged` set the flag, then the
+    // text-field listener saw the marker gone and cleared it again on the next
+    // rebuild, so Run stayed blocked and the tick appeared not to work.
+    test('a tick survives deleting the OCR block, because the gate is satisfied '
+        'either way', () {
+      final merged = AiViewState.mergeScreenshotText('captured', 'ocr')!;
+      // Ticked, text untouched: allowed.
+      expect(AiViewState.hasUnconfirmedOcr(merged, acknowledged: true), isFalse);
+      // Ticked, then the marker deleted: also allowed, and no marker remains to
+      // re-arm the gate.
+      final edited = merged.replaceAll(AiViewState.ocrMarker, '');
+      expect(edited, isNot(contains(AiViewState.ocrMarker)));
+      expect(AiViewState.hasUnconfirmedOcr(edited, acknowledged: true), isFalse);
+    });
+
+    test('the marker it looks for is the one it writes', () {
+      final merged = AiViewState.mergeScreenshotText('a', 'b');
+      expect(merged, contains(AiViewState.ocrMarker));
+    });
+  });
 }

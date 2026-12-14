@@ -1,13 +1,15 @@
-import 'dart:io';
+﻿import 'dart:io';
 
 import 'package:clipboard_watcher/clipboard_watcher.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:hotkey_manager/hotkey_manager.dart';
 import 'package:tray_manager/tray_manager.dart';
+import 'package:win32/win32.dart';
 import 'package:window_manager/window_manager.dart';
 
 import 'package:type_the_clipboard/core/keyboard_navigable.dart';
+import 'package:type_the_clipboard/core/target_window.dart';
 import 'package:type_the_clipboard/core/typing_guard.dart';
 import 'package:type_the_clipboard/input_simulator.dart';
 import 'package:type_the_clipboard/models/hotkey_binding.dart';
@@ -19,6 +21,8 @@ import 'package:type_the_clipboard/views/credentials_view.dart';
 import 'package:type_the_clipboard/views/otp_view.dart';
 import 'package:type_the_clipboard/views/settings_view.dart';
 import 'package:type_the_clipboard/views/shortcuts_dialog.dart';
+import 'package:type_the_clipboard/views/target_bar.dart';
+import 'package:type_the_clipboard/views/window_picker.dart';
 
 class AutoTyperHome extends StatefulWidget {
   final SettingsService settings;
@@ -48,9 +52,20 @@ class _AutoTyperHomeState extends State<AutoTyperHome>
   final List<String> _history = [];
   final int _maxHistory = 10;
 
-  int _lastTargetHwnd = 0;
-  String _lastTargetTitle = '';
+  /// The window every tab reads from and types into.
+  ///
+  /// Shared, because the AI tab reads it, OTP types into it and the Credentials
+  /// tab matches against its title. Set by a hotkey (which knows what was in
+  /// front at that instant) or by the user clicking "Pick window".
+  final TargetWindow _target = TargetWindow();
   bool _isExitDialogOpen = false;
+
+  /// Whether the AI tab is shown in a generous, near-screen window.
+  ///
+  /// Not persisted: it is a session convenience, so the small always-on-top
+  /// panel comes back after a restart. Turning it on moves the window to the
+  /// top-left and grows it; turning it off restores the panel size.
+  bool _aiMaximised = false;
 
   late final KeyEventCallback _keyboardHandler;
 
@@ -58,6 +73,9 @@ class _AutoTyperHomeState extends State<AutoTyperHome>
   void initState() {
     super.initState();
     _keyboardHandler = _handleKeyEvent;
+    // The target is shown in the AI tab and used by several tabs, so a change
+    // has to reach the widgets.
+    _target.addListener(_onTargetChanged);
     windowManager.addListener(this);
     trayManager.addListener(this);
     clipboardWatcher.addListener(this);
@@ -70,6 +88,8 @@ class _AutoTyperHomeState extends State<AutoTyperHome>
   @override
   void dispose() {
     HardwareKeyboard.instance.removeHandler(_keyboardHandler);
+    _target.removeListener(_onTargetChanged);
+    _target.dispose();
     windowManager.removeListener(this);
     trayManager.removeListener(this);
     clipboardWatcher.removeListener(this);
@@ -78,9 +98,12 @@ class _AutoTyperHomeState extends State<AutoTyperHome>
     super.dispose();
   }
 
+  void _onTargetChanged() {
+    if (mounted) setState(() {});
+  }
+
   @override
-  void onClipboardChanged() async {
-    final data = await Clipboard.getData(Clipboard.kTextPlain);
+  void onClipboardChanged() async {    final data = await Clipboard.getData(Clipboard.kTextPlain);
     final text = data?.text;
     if (text != null && text.trim().isNotEmpty) {
       setState(() {
@@ -226,9 +249,43 @@ class _AutoTyperHomeState extends State<AutoTyperHome>
     }
   }
 
+  /// Lets the user choose the target from a list of open windows.
+  ///
+  /// A named list, not a click on a screenshot: every entry can be read, it
+  /// cannot select the wrong window because a capture was offset, and it works
+  /// without any keyboard shortcut.
+  Future<int?> _pickTargetWindow() async {
+    if (!mounted) return null;
+    final self = await _ownHandle();
+    if (!mounted) return null;
+    final chosen = await showWindowChooser(
+      context,
+      selfHandle: self,
+      currentHandleTitle: _target.title,
+    );
+    if (chosen != null && chosen != 0) {
+      _target.set(chosen);
+    }
+    return chosen;
+  }
+
+  /// This window's handle, so the picker can never select Typecraft itself.
+  ///
+  /// Read from the same method channel `window_manager` uses; there is no
+  /// getter for it in 0.5.x.
+  Future<int> _ownHandle() async {
+    try {
+      final id = await const MethodChannel('window_manager')
+          .invokeMethod<int>('getHandle');
+      return id ?? 0;
+    } catch (e) {
+      debugPrint('[Target] could not read own window handle: $e');
+      return 0;
+    }
+  }
+
   void _captureTarget() {
-    _lastTargetHwnd = InputSimulator.getActiveWindow();
-    _lastTargetTitle = InputSimulator.getActiveWindowTitle();
+    _target.set(InputSimulator.getActiveWindow());
   }
 
   Future<void> _showWindow(int tab) async {
@@ -239,9 +296,90 @@ class _AutoTyperHomeState extends State<AutoTyperHome>
     if (tab == _credentialsTab) {
       _reloadCredentials();
     }
-    await windowManager.setAlignment(Alignment.bottomRight);
+    // The near-screen AI window keeps its position and size. Re-aligning it to
+    // the bottom-right corner would move it off the screen edge every time a
+    // hotkey brought it forward.
+    if (!(_aiMaximised && tab == _aiTab)) {
+      await windowManager.setAlignment(Alignment.bottomRight);
+    }
     await windowManager.show();
     await windowManager.focus();
+  }
+
+  /// Puts the panel back in its usual corner when the AI tab no longer needs
+  /// the room.
+  ///
+  /// The window has no frame, so a near-screen panel is also the only way back
+  /// to "normal" for a user who moved it somewhere awkward.
+  Future<void> _resetPanelLayout() async {
+    if (_aiMaximised) return;
+    await windowManager.setSize(const Size(360, 520));
+    await windowManager.setAlignment(Alignment.bottomRight);
+  }
+
+  /// Grows the window to a generous, near-screen panel for the AI tab.
+  ///
+  /// The default 360 px panel is right for pasting a password and wrong for
+  /// reading OCR text or checking what an image request contains, which is why
+  /// the AI tab can ask for room.
+  Future<void> _applyMaximisedPanel() async {
+    if (!mounted) return;
+    // MediaQuery rather than the window: it reports the same device pixel ratio
+    // as the widgets that draw, which is what the size below is expressed in.
+    final ratio = MediaQuery.of(context).devicePixelRatio;
+    final scale = ratio <= 0 ? 1.0 : ratio;
+    final screenWidth = GetSystemMetrics(SM_CXVIRTUALSCREEN) / scale;
+    final screenHeight = GetSystemMetrics(SM_CYVIRTUALSCREEN) / scale;
+    final width = (screenWidth * 0.62).clamp(360.0, screenWidth);
+    final height = (screenHeight * 0.78).clamp(420.0, screenHeight);
+    await windowManager.setMinimumSize(Size(width * 0.5, height * 0.5));
+    await windowManager.setBounds(Rect.fromLTWH(24, 24, width, height));
+  }
+
+  /// Grows the window while the snip picker is open.
+  ///
+  /// Remembered so the panel can be put back exactly as it was: a user who had
+  /// already enlarged it with the ⛶ button must not be shrunk by cancelling a
+  /// snip.
+  Rect? _pickerSavedBounds;
+
+  Future<void> _enlargeWindow() async {
+    if (!mounted) return;
+    // Read the ratio before the await so the context is not used across the gap.
+    final ratio = MediaQuery.of(context).devicePixelRatio;
+    _pickerSavedBounds = await windowManager.getBounds();
+    final scale = ratio <= 0 ? 1.0 : ratio;
+    final screenWidth = GetSystemMetrics(SM_CXVIRTUALSCREEN) / scale;
+    final screenHeight = GetSystemMetrics(SM_CYVIRTUALSCREEN) / scale;
+    // Nearly the whole screen: the point of the resize is to see the picture
+    // well enough to aim at a word.
+    final width = (screenWidth * 0.94).clamp(360.0, screenWidth);
+    final height = (screenHeight * 0.90).clamp(420.0, screenHeight);
+    await windowManager.setMinimumSize(Size(width * 0.5, height * 0.5));
+    await windowManager.setBounds(Rect.fromLTWH(12, 12, width, height));
+  }
+
+  Future<void> _restoreWindow() async {
+    final saved = _pickerSavedBounds;
+    _pickerSavedBounds = null;
+    if (saved == null) return;
+    if (_aiMaximised) {
+      await _applyMaximisedPanel();
+    } else {
+      await windowManager.setMinimumSize(const Size(360, 420));
+      await windowManager.setBounds(saved);
+    }
+  }
+
+  Future<void> _setAiMaximised(bool value) async {
+    setState(() => _aiMaximised = value);
+    if (value) {
+      await _applyMaximisedPanel();
+      return;
+    }
+    await windowManager.setMinimumSize(const Size(360, 420));
+    await windowManager.setSize(const Size(360, 520));
+    await windowManager.setAlignment(Alignment.bottomRight);
   }
 
   /// Hotkey entry point: opens the AI tab with the focused window already
@@ -255,7 +393,7 @@ class _AutoTyperHomeState extends State<AutoTyperHome>
   /// screenshot photographed the app instead of the document. It is shown
   /// once the read has finished.
   Future<void> _showClipboardOrCaptureSelection() async {
-    final hwnd = _lastTargetHwnd;
+    final hwnd = _target.handle;
 
     if (!widget.settings.aiAutoCaptureSelection || hwnd == 0) {
       await _showWindow(_aiTab);
@@ -273,6 +411,13 @@ class _AutoTyperHomeState extends State<AutoTyperHome>
     await state?.captureOnly(hwnd);
 
     await _showWindow(_aiTab);
+
+    // Step 4, only after Typecraft is on screen. The user should see the app
+    // and be asked what to read, not have a full-screen overlay appear while
+    // the text chain is still moving focus around.
+    if (state?.takeOfferSnip() ?? false) {
+      await state?.beginSnipFromScreen();
+    }
   }
 
   Future<void> _reloadCredentials() async {
@@ -295,11 +440,11 @@ class _AutoTyperHomeState extends State<AutoTyperHome>
     // Drive the OTP view to compute a code without opening the UI.
     state.refresh();
     final code = state.currentCode;
-    if (code.length != 6 || _lastTargetHwnd == 0) return;
+    if (code.length != 6 || _target.handle == 0) return;
 
     await TargetTypewriter.write(
       code,
-      hwnd: _lastTargetHwnd,
+      hwnd: _target.handle,
       delayMs: 10,
     );
   }
@@ -484,6 +629,31 @@ class _AutoTyperHomeState extends State<AutoTyperHome>
                             ),
                           ),
                         ),
+                        if (!_aiMaximised) ...[
+                          const SizedBox(width: 2),
+                          // Without a frame there is no title bar to drag, so
+                          // this is how a panel moved somewhere awkward gets
+                          // back to its corner.
+                          InkWell(
+                            onTap: _resetPanelLayout,
+                            hoverColor: const Color(0xFF89B4FA),
+                            borderRadius: BorderRadius.circular(4),
+                            child: const Padding(
+                              padding: EdgeInsets.symmetric(
+                                horizontal: 6,
+                                vertical: 2,
+                              ),
+                              child: Tooltip(
+                                message: 'Reset window position',
+                                child: Icon(
+                                  Icons.restart_alt,
+                                  size: 13,
+                                  color: Color(0xFFA6ADC8),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
                         const SizedBox(width: 4),
                         InkWell(
                           onTap: () => windowManager.hide(),
@@ -551,6 +721,16 @@ class _AutoTyperHomeState extends State<AutoTyperHome>
                   ),
                   const Divider(height: 1, color: Color(0xFF45475A)),
 
+                  // Target bar: global, because every tab reads from or types
+                  // into the same window. Not shown on Settings, which has no
+                  // target.
+                  if (_tabIndex != _settingsTab)
+                    TargetBar(
+                      target: _target,
+                      busy: false,
+                      onPick: _pickTargetWindow,
+                    ),
+
                   // Body
                   Expanded(
                     child: IndexedStack(
@@ -562,25 +742,29 @@ class _AutoTyperHomeState extends State<AutoTyperHome>
                           history: _history,
                           onClear: () => setState(() => _history.clear()),
                           settings: widget.settings,
-                          targetHwnd: _lastTargetHwnd,
+                          targetHwnd: _target.handle,
                         ),
                         OtpView(
                           key: _tabKeys[_otpTab] as GlobalKey<OtpViewState>,
                           settings: widget.settings,
-                          targetHwnd: _lastTargetHwnd,
+                          targetHwnd: _target.handle,
                         ),
                         CredentialsView(
                           key: _tabKeys[_credentialsTab]
                               as GlobalKey<CredentialsViewState>,
                           settings: widget.settings,
-                          targetTitle: _lastTargetTitle,
-                          targetHwnd: _lastTargetHwnd,
+                          targetTitle: _target.title,
+                          targetHwnd: _target.handle,
                         ),
                         AiView(
                           key: _tabKeys[_aiTab] as GlobalKey<AiViewState>,
                           settings: widget.settings,
-                          targetTitle: _lastTargetTitle,
-                          targetHwnd: _lastTargetHwnd,
+                          targetTitle: _target.title,
+                          targetHwnd: _target.handle,
+                          maximised: _aiMaximised,
+                          onMaximisedChanged: _setAiMaximised,
+                          enlargeWindow: _enlargeWindow,
+                          restoreWindow: _restoreWindow,
                         ),
                         SettingsView(
                           settings: widget.settings,
@@ -679,3 +863,6 @@ class _AutoTyperHomeState extends State<AutoTyperHome>
     );
   }
 }
+
+
+

@@ -1,13 +1,17 @@
-import 'package:flutter/material.dart';
+﻿import 'package:flutter/material.dart';
 import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:hotkey_manager/hotkey_manager.dart';
 import 'package:window_manager/window_manager.dart';
 
 import 'package:type_the_clipboard/app/auto_typer_home.dart';
+import 'package:type_the_clipboard/services/screen_capture_service.dart';
 import 'package:type_the_clipboard/services/settings_service.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  // Before anything measures the screen: one coordinate space for rectangles
+  // and pixels, or screenshots photograph the wrong area.
+  ScreenCaptureService.ensureDpiAware();
   await windowManager.ensureInitialized();
   await hotKeyManager.unregisterAll();
   await dotenv.load();
@@ -93,3 +97,4 @@ ThemeData _darkTheme() {
     ),
   );
 }
+

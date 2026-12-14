@@ -40,7 +40,11 @@ flutter test
   2. **Office COM** (Word `Content.Text`, Excel every sheet of `UsedRange`), capability-detected per app and cached, never a prerequisite;
   3. **Clipboard** (`Ctrl+C`, then `Ctrl+A`+`Ctrl+C`) — the universal fallback for Excel without Office, PowerPoint, Notepad++, VS Code, browsers, Citrix.
   Returns `WindowText { text, method, warning }`; `methodLabel` feeds the status line so the user knows what happened. Cap `maxChars = 100000`.
-- `lib/services/screen_capture_service.dart` — GDI window screenshot, BMP → PNG via `System.Drawing`.
+  A fourth strategy, **snip + OCR** (`WindowReadMethod.screenshot`), is deliberately *not* attempted inside `read`: it opens a dialog, so it cannot run unseen. `AiView` owns it, and it runs only from the user's **Read window** button. Never add a dialog to `read` — the `Ctrl+Alt+Space` path calls it unattended.
+- `lib/core/snip_geometry.dart` — pure geometry for the snip: `normaliseDrag`, `isUsableRegion` (min 8 px), `fitImageBox` (the picture's laid-out shape) and `drawnToImage` (drag pixels → image pixels). Unit-tested because a mistake here crops the wrong pixels with no error anywhere — which is exactly how a drag came back shifted to the right.
+- `lib/views/snip_overlay.dart` — `SnipPicker`: an ordinary dialog showing the captured window with a drag-rectangle and exactly three buttons: **Cancel**, **Use the whole window**, **Use this area**. Returns `SnipChoice { region }`; a drag never cancels the read, only Cancel does.
+- `lib/services/snip_service.dart` — `SnipService.snip(context, hwnd:)`: take the picture already captured **before** the text read (or capture one) → OCR the **whole** window → show the picker → crop and re-OCR the crop. Returns `SnipResult { text, pngBytes }`.
+- `lib/services/screen_capture_service.dart` — window capture via `PrintWindow(PW_RENDERFULLCONTENT)` with a GDI `BitBlt` fallback; `captureRegion`, `cropPng`, `looksBlank`, `windowScale`, `getWindowBounds`; BMP → PNG via `System.Drawing`.
 - `lib/startup_helper.dart` — `StartupHelper.setAutoStart(bool)` / `isAutoStartEnabled` via the `HKCU` `Run` key.
 - `lib/input_simulator.dart` — Win32 `SendInput` helpers (`typeText`, `pressKey`, `copyViaShortcut`, `activateWindow`, `isFocused`, etc.).
 - `lib/core/keyboard_navigable.dart` — interface for tabs that support Up/Down/Enter navigation plus the optional `typeUsername` / `typePassword` actions.
@@ -136,6 +140,107 @@ flutter test
     Settings `aiScreenshotAsImage` (key `AI_SCREENSHOT_TEXT_ONLY`) is on, or
     the per-capture override under the screenshot row is ticked. If OCR returns
     nothing, `_sendImageOverride` falls back to sending the image.
+  - **OCR text is gated before it is sent.** While the source still contains
+    `AiViewState.ocrMarker`, `_runTask` refuses to run until the user ticks
+    "I've checked this text" (Option C). `_ocrAcknowledged` is reset by every
+    `_setSourceText` (i.e. every new capture) and by editing the source, so a
+    tick for one image can never authorise another. Deleting the marker by hand
+    is an equally valid acknowledgement and hides the checkbox. OCR turns `/`
+    into `l`, `@` into `a` and `0` into `O`; an answer built on such a decoy is
+    confidently wrong, which is why the gate is per-text, not a setting.
+  - **Reading a window** has exactly one button, **Read window** (it replaced
+    **Capture selection** and the target bar's **Read**, which were the same
+    call under two names). It runs the whole text strategy chain and, when the
+    window shows no copyable text, opens the snip picker. It is the only
+    entry point with the picture fallback, so the user never has to know which
+    button has it. Not offered on the Clipboard tab: that list has its own
+    Type / Paste actions, and a read there would be a tab switch in disguise.
+  - **The snip reads first and crops second.** The window is captured and OCR'd
+    **whole** before any dialog appears, so a stray drag or a cancelled crop
+    can never lose the text: the picker's primary button reads "Use the whole
+    window" until something is selected. The picker has a drag rectangle and
+    exactly three buttons — **Cancel**, **Use the whole window**, **Use this
+    area**. `Esc` or Cancel abandons the snip.
+  - **The attachment is the whole window; only the OCR hint is capped.**
+    `captureSelectionOrWindow` caps its picture at **720 px**, which is right
+    for a quick local OCR hint and was wrong for everything else. On a
+    maximised window the cap is exactly half the picture, so the attached image
+    ended at line 30 while the text reached line 62 — the user could not see
+    what was being sent. `AiView._captureCore` now takes **two** pictures:
+    `_screenshot` (whole window, shown and attached) and `_ocrHintPng` (capped,
+    read by `OcrService` only). `test/attachment_is_full_window_test.dart` pins
+    the difference on a real maximised window.
+  - **The snip always captures the window itself, never the attachment.**
+    `SnipService.snip` calls `captureWindow` and takes no picture from the
+    caller, so the picker can never be handed a capped picture.
+    `test/snip_full_window_test.dart` pins this too.
+  - **The picker paints with `RawImage`, not `Image.memory`.** `Image.memory`
+    sizes itself from the *decoded picture* rather than from its parent:
+    `RenderImage._sizeForConstraints` replaces the incoming constraints with
+    `tightFor(width, height)` — both null — so inside the picker's fixed box the
+    picture could stop short of the box. `SnipPictureCache` decodes the PNG
+    before the dialog opens and `_SizedRawImage` gives `RawImage` an explicit
+    size, so it paints into exactly its box.
+    `test/snip_picture_painted_test.dart` guards it.
+  - **The drag is mapped through the box the picture was actually laid out
+    in**, measured with a `LayoutBuilder` (`fitImageBox`), never an assumed
+    one. A `Dialog` clamps a child that does not fit, so mapping against the
+    unclamped size sent every selection to the right of where it was drawn.
+  - **There is no "Tighten" and no "Also read the rest".** Both were removed at
+    the user's request: they guessed at what the user wanted instead of letting
+    Cancel / Use the whole window / Use this area answer it.
+  - **The snip reuses the picture taken before the text was read.** Reading
+    text drives the target (focus, `Ctrl+A`, `Ctrl+C`); a window that refuses
+    puts up an "Action Blocked" notice within seconds, so a fresh capture taken
+    afterwards photographed the notice. `AiView._preReadCapture` is that
+    earlier picture, and `SnipService.snip(picture:)` prefers it.
+  - **Window capture does not use screen coordinates.** `captureWindow` calls
+    `PrintWindow(PW_RENDERFULLCONTENT)` with a bitmap the size of the part of
+    the window that is **on screen** (`visibleFrame`), not the raw
+    `GetWindowRect`. A maximised window sits at `-8,-8` so its invisible resize
+    borders hang off the edges, and Chromium — Chrome, and every PWA built from
+    it: Teams, Outlook, WhatsApp Web — paints through a render child
+    (`Chrome_RenderWidgetHostHWND` / an intermediate D3D window) that stops at
+    the screen edge. `PrintWindow` returns success while leaving the off-screen
+    strip unpainted, so asking for the raw frame size loses exactly the window
+    frame's height at the bottom. This was reported twice, once as "missing the
+    bottom part" and once as the taskbar showing through a full-size preview.
+    Windows that refuse to render — some Citrix, Java and older Win32 windows —
+    return success with a flat bitmap; `looksBlank` catches that and the GDI
+    `BitBlt` path is used instead, which is why
+    `ScreenCaptureService.lastWindowMethod` is logged (`PrintWindow` or `GDI`).
+  - **No DPI scaling is applied to a window rectangle, anywhere.** An earlier
+    revision multiplied by `windowScale(hwnd)` on the assumption that
+    `GetWindowRect` returns DIPs; on a per-monitor-aware thread it already
+    returns physical pixels. `windowScale` survives only for logging.
+  - `tool/measure_window.dart` dumps a real window's rectangle, DWM bounds,
+    DPI, children and what `PrintWindow`/`BitBlt` return — run it with
+    `dart run tool/measure_window.dart "Teams"` before changing capture code.
+  - **Typecraft hides only for the capture**, not for the dialog: the panel
+    overlaps the target's bottom-right corner, which the GDI fallback copies.
+    The window comes back before the picker opens.
+  - A snip switches to **text only** (`_sendImageOverride = false`): the user
+    already picked the exact pixels, so the image adds nothing; if OCR finds
+    nothing the image is sent instead.
+  - **A copy that changes nothing is rejected.** `TextExtractor.isCopyResultValid`
+    requires the clipboard to differ from what it held before (and to be
+    non-blank). A window that refuses `Ctrl+C` or shows a refusal notice used
+    to let the *previous* clipboard contents — or the dialog itself — become
+    the captured text; now that strategy simply fails and the chain moves on.
+  - **Click the screenshot preview** to open it full-size in an in-app dialog
+    (`ScreenshotViewer`), zoomable, with a line saying whether the image will
+    actually be sent. Deliberately in-app instead of Windows Photos: no extra
+    process, no focus theft from the target, works under Citrix. The caption
+    under the preview repeats the send/not-send state.
+  - **The viewer can crop the attached picture.** A **Crop** gesture (a
+    double-click on the picture, and a button for the mouse-only path) turns
+    the viewer into a crop surface; the dragged region is cropped out of the
+    picture, OCR'd, and **replaces** the Source text, and the crop becomes the
+    attached picture. This is the way to narrow a picture that was read too
+    widely: re-reading the window would focus the target and press Ctrl+A again,
+    and the window may have moved or changed in the meantime. The Run gate still
+    applies after a crop, and a crop that reads nothing leaves the source alone
+    and says so. `test/screenshot_viewer_crop_test.dart` covers it.
   - On approval, types the text back into the target window (replacing whatever was selected).
   - Result actions: **Replace selection / Type result** (real line breaks — Notepad,
     e-mail), **Type as chat** (line breaks as `Shift+Enter` — Webex, Teams, Slack),

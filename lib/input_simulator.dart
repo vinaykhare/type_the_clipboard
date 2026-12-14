@@ -637,6 +637,70 @@ class InputSimulator {
     return 0;
   }
 
+  /// First top-level window with a title for which [matches] returns true.
+  ///
+  /// [matches] receives the window title and its process name (lower case,
+  /// without `.exe`). Used by tests to find a window of a given application
+  /// without hard-coding a title.
+  static int findWindow(bool Function(String title, String process) matches) {
+    final desktop = GetDesktopWindow();
+    final buffer = wsalloc(256);
+    var hwnd = GetWindow(desktop, GW_CHILD);
+    while (hwnd != 0) {
+      final len = GetWindowText(hwnd, buffer, 256);
+      if (len > 0) {
+        final title = buffer.toDartString();
+        if (matches(title, getProcessName(hwnd).toLowerCase())) {
+          free(buffer);
+          return hwnd;
+        }
+      }
+      hwnd = GetWindow(hwnd, GW_HWNDNEXT);
+    }
+    free(buffer);
+    return 0;
+  }
+
+  /// Top-level window under the screen point ([x], [y]) in physical pixels.
+  ///
+  /// Returns `0` when there is nothing there. The point is resolved through
+  /// `GetAncestor(..., GA_ROOT)` so the result is the application's real window
+  /// rather than an inner control — reading or typing into an inner control of
+  /// a different process is not something Typecraft supports.
+  static int windowAtPoint(int x, int y) {
+    final point = calloc<POINT>();
+    try {
+      point.ref.x = x;
+      point.ref.y = y;
+      final hit = WindowFromPoint(point.ref);
+      if (hit == 0) return 0;
+      final root = GetAncestor(hit, GA_ROOT);
+      return root == 0 ? hit : root;
+    } finally {
+      free(point);
+    }
+  }
+
+  /// Visible top-level windows, in no particular order.
+  ///
+  /// Used by the target chooser. Filters out windows the user cannot see, so
+  /// the list is what is on the taskbar rather than every hidden helper window
+  /// the applications keep around.
+  static List<int> listTopLevelWindows() {
+    final result = <int>[];
+    final desktop = GetDesktopWindow();
+    var hwnd = GetWindow(desktop, GW_CHILD);
+    while (hwnd != 0) {
+      final style = GetWindowLongPtr(hwnd, GWL_STYLE);
+      const wsVisible = 0x10000000;
+      if ((style & wsVisible) != 0) {
+        result.add(hwnd);
+      }
+      hwnd = GetWindow(hwnd, GW_HWNDNEXT);
+    }
+    return result;
+  }
+
   /// Collects visible text from all child windows of [hwnd] recursively.
   static List<String> collectChildWindowTexts(int hwnd) {
     final texts = <String>[];

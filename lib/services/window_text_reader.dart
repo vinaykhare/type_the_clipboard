@@ -24,6 +24,12 @@ enum WindowReadMethod {
   /// browsers, but replaces the clipboard and only sees loaded content.
   clipboard,
 
+  /// Text read from a screenshot of a region the user picked (`Snip…`, or
+  /// offered when every other strategy failed). The only way to read windows
+  /// that expose no text at all: pictures, games, PDF viewers and remote
+  /// desktops.
+  screenshot,
+
   /// Nothing worked.
   none,
 }
@@ -50,13 +56,15 @@ class WindowText {
         WindowReadMethod.automation => 'UI Automation',
         WindowReadMethod.officeCom => 'Office',
         WindowReadMethod.clipboard => 'clipboard',
+        WindowReadMethod.screenshot => 'screenshot',
         WindowReadMethod.none => 'nothing',
       };
 }
 
 /// Reads the text of a window, whatever kind of application it is.
 ///
-/// Three strategies, tried in order of increasing disruption:
+/// Three strategies run without the user, tried in order of increasing
+/// disruption:
 ///
 /// 1. **UI Automation** — only Microsoft Word exposes its full document body
 ///    through `TextPattern` (measured: 65 000 characters of a real `.docx`
@@ -67,10 +75,17 @@ class WindowText {
 /// 3. **Clipboard** — `Ctrl+A` + `Ctrl+C`. The universal fallback; it is the
 ///    only thing that works for Notepad++, VS Code, browsers and Citrix.
 ///
+/// A fourth strategy, **snip + OCR**, exists but is deliberately *not* tried
+/// here: it needs a rectangle dragged by the user, so it cannot run unseen and
+/// must never open a dialog from inside a reader that the hotkey calls
+/// unattended. `AiView` owns it — the `Snip…` button, and the offer in the
+/// "no text captured" status — and reports back with
+/// [WindowReadMethod.screenshot].
+///
 /// Excel specifically cannot be read through UI Automation: its grid exposes
 /// 1 188 `DataItem`s whose names are cell *addresses* (`A1`, `AA44`), never
 /// values, and off-screen rows are absent entirely. PowerPoint exposes no
-/// document at all. Both therefore need COM or the clipboard.
+/// document at all. Both therefore need COM, the clipboard, or a snip.
 class WindowTextReader {
   /// Hard cap, matching the document-extraction limit used elsewhere.
   static const int maxChars = 100000;
@@ -188,8 +203,8 @@ class WindowTextReader {
       method: WindowReadMethod.none,
       warning: isWord || isExcel
           ? 'Could not read this window. Copying it produced no text.'
-          : 'Could not read this window. It may expose no text to '
-              'automation; try a screenshot snip instead.',
+          : 'Could not read this window: it shows no text that can be '
+              'copied. Use Snip… to read it from the screen instead.',
     );
   }
 

@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:math' as math;
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -10,9 +12,11 @@ import 'package:type_the_clipboard/services/llm_service.dart';
 import 'package:type_the_clipboard/services/ocr_service.dart';
 import 'package:type_the_clipboard/services/screen_capture_service.dart';
 import 'package:type_the_clipboard/services/settings_service.dart';
+import 'package:type_the_clipboard/services/snip_service.dart';
 import 'package:type_the_clipboard/services/text_extractor.dart';
 import 'package:type_the_clipboard/services/target_typewriter.dart';
 import 'package:type_the_clipboard/services/window_text_reader.dart';
+import 'package:type_the_clipboard/views/screenshot_viewer.dart';
 
 /// AI rephrase view: capture text (and optionally a screenshot) from the
 /// active window, send it to an LLM, refine it with follow-up remarks, then
@@ -22,11 +26,30 @@ class AiView extends StatefulWidget {
   final String? targetTitle;
   final int? targetHwnd;
 
+  /// Whether the AI tab is currently shown in a near-screen window.
+  final bool maximised;
+
+  /// Asks the shell to switch between the small panel and the near-screen
+  /// window.
+  final Future<void> Function(bool)? onMaximisedChanged;
+
+  /// Enlarges the window for the snip picker, and puts it back afterwards.
+  ///
+  /// Dragging a rectangle over a 360 px panel is guesswork, so the panel is
+  /// grown while the picker is open. This only changes the window's size; the
+  /// picture inside is the ordinary window capture.
+  final Future<void> Function()? enlargeWindow;
+  final Future<void> Function()? restoreWindow;
+
   const AiView({
     super.key,
     required this.settings,
     this.targetTitle,
     this.targetHwnd,
+    this.maximised = false,
+    this.onMaximisedChanged,
+    this.enlargeWindow,
+    this.restoreWindow,
   });
 
   @override
@@ -56,7 +79,23 @@ class AiViewState extends State<AiView> implements KeyboardNavigableView {
   bool _isBusy = false;
 
   Uint8List? _screenshot;
+
+  /// The capped picture used only for local OCR of the attachment.
+  ///
+  /// `_screenshot` is what the user sees and what is sent: the whole window.
+  /// OCR runs on this smaller copy because it is faster and its text is only a
+  /// hint — but the attachment must never be the small one, or the user is shown
+  /// a truncated picture and cannot tell what the model received.
+  Uint8List? _ocrHintPng;
   bool _includeScreenshot = false;
+
+  /// Whether the user confirmed the OCR text currently in the source.
+  ///
+  /// Reset on every capture and whenever the source is edited, so a tick made
+  /// for one image can never authorise a different one. OCR misreads `/` as
+  /// `l`, `@` as `a` and `0` as `O`, and an answer built on such a decoy is
+  /// confidently wrong, so the tick is a per-text gate rather than a setting.
+  bool _ocrAcknowledged = false;
 
   /// Per-capture override of the "send as image" setting. `null` means
   /// "follow Settings".
@@ -102,6 +141,8 @@ class AiViewState extends State<AiView> implements KeyboardNavigableView {
   /// Updates both the state and the source text field.
   void _setSourceText(String? text) {
     _sourceText = text;
+    // A new capture is a new image: any earlier confirmation does not apply.
+    _ocrAcknowledged = false;
     final value = text ?? '';
     if (_sourceController.text != value) {
       _sourceController.value = TextEditingValue(
@@ -142,6 +183,28 @@ class AiViewState extends State<AiView> implements KeyboardNavigableView {
     }
   }
 
+  /// Handles the "Read window" button.
+  ///
+  /// Two steps, in the order a user expects: text first, picture only when the
+  /// text path found nothing. It used to be two buttons in two places, and the
+  /// user had to know which one had the fallback; now there is one.
+  Future<void> _readWindow() async {
+    final hwnd = widget.targetHwnd ?? InputSimulator.getActiveWindow();
+    if (hwnd == 0) {
+      setState(() => _status =
+          'No target window. Pick one in the bar above, or switch to the app '
+          'you want to read.');
+      return;
+    }
+    await captureOnly(hwnd);
+    // The text readers drive the target (focus, Ctrl+A, Ctrl+C). The picture
+    // reader does not need anything in front, but it must not photograph this
+    // panel either — `_snip` hides the window for the capture itself.
+    if (mounted && takeOfferSnip()) {
+      await beginSnipFromScreen();
+    }
+  }
+
   /// Captures the text of [hwnd] so the AI tab opens ready to use.
   ///
   /// This deliberately stops there: it does **not** pick a task, does not send
@@ -150,8 +213,29 @@ class AiViewState extends State<AiView> implements KeyboardNavigableView {
   /// Previously this ran the last task and typed the answer back, which
   /// rewrote the focused window (or a chat box) with text the user never
   /// asked for.
+  ///
+  /// When no text can be read at all, the snip is offered (step 4).
   Future<void> captureOnly(int hwnd) async {
-    await _captureWith(CaptureMode.auto, hwnd);
+    await _captureCore(CaptureMode.auto, hwnd, offerSnipOnFailure: true);
+  }
+
+  /// Takes the choice that starts step 4, skipping the text capture.
+  ///
+  /// Called by the shell after it has settled the window, so the user sees
+  /// Typecraft and an ordinary dialog instead of a full-screen overlay opening
+  /// by itself out of a hotkey press.
+  Future<void> beginSnipFromScreen({bool targetMayBeBehindThisWindow = true}) {
+    return _snip(targetMayBeBehindThisWindow: targetMayBeBehindThisWindow);
+  }
+
+  /// Whether the last text capture found nothing, so step 4 should follow.
+  ///
+  /// The shell reads this instead of reacting to a status string: one path,
+  /// one decision, and a button press can reuse it.
+  bool takeOfferSnip() {
+    final offer = _offerSnipAfterCapture;
+    _offerSnipAfterCapture = false;
+    return offer;
   }
 
   /// Task for the primary action: the text in the command box when the user
@@ -186,7 +270,18 @@ class AiViewState extends State<AiView> implements KeyboardNavigableView {
   CaptureMode get _captureMode =>
       _modeOverride ?? CaptureMode.fromKey(widget.settings.aiCaptureMode);
 
-  Future<void> _captureWith(CaptureMode mode, [int? overrideHwnd]) async {
+  Future<void> _captureWith(
+    CaptureMode mode, [
+    int? overrideHwnd,
+  ]) async {
+    await _captureCore(mode, overrideHwnd, offerSnipOnFailure: false);
+  }
+
+  Future<void> _captureCore(
+    CaptureMode mode,
+    int? overrideHwnd, {
+    required bool offerSnipOnFailure,
+  }) async {
     final hwnd = overrideHwnd ??
         widget.targetHwnd ??
         InputSimulator.getActiveWindow();
@@ -217,13 +312,25 @@ class AiViewState extends State<AiView> implements KeyboardNavigableView {
         await Future<void>.delayed(const Duration(milliseconds: 150));
       }
       try {
-        final shot = await ScreenCaptureService.captureSelectionOrWindow(hwnd);
-        _screenshot = shot?.pngBytes;
+        // Two pictures, deliberately:
+        //
+        // * `captureSelectionOrWindow` is capped at 720 px and is what local
+        //   OCR reads. It is a hint for the model, so a small picture is fine
+        //   and keeps the PowerShell round trip short.
+        // * the attachment is the **whole window**. Using the capped picture
+        //   here cut a maximised window in half — the attached image showed
+        //   30 of 64 lines while the text reached line 62, because the OCR ran
+        //   on the capped copy and the user could not see what was sent.
+        final hint = await ScreenCaptureService.captureSelectionOrWindow(hwnd);
+        final full = await ScreenCaptureService.captureWindow(hwnd);
+        _screenshot = (full ?? hint)?.pngBytes;
+        _ocrHintPng = hint?.pngBytes;
       } finally {
         if (wasVisible && mounted) await windowManager.show();
       }
     } else {
       _screenshot = null;
+      _ocrHintPng = null;
     }
 
     // Read the screenshot locally: the text goes into the prompt as a hint so
@@ -232,7 +339,7 @@ class AiViewState extends State<AiView> implements KeyboardNavigableView {
     String? ocrText;
     if (_screenshot != null && !_sendScreenshotAsImage) {
       setState(() => _status = 'Reading text from the screenshot...');
-      ocrText = await OcrService.readText(_screenshot!);
+      ocrText = await OcrService.readText(_ocrHintPng ?? _screenshot!);
     }
 
     final read = await WindowTextReader.read(hwnd, token: token, mode: mode);
@@ -254,10 +361,15 @@ class AiViewState extends State<AiView> implements KeyboardNavigableView {
       _setSourceText(null);
       setState(() {
         _isBusy = false;
-        _status = read.warning ??
-            'No text captured. Select text in the target window or type '
-                'it below.';
+        _status = read.warning ?? 'No text captured.';
       });
+      // Step 4: the application shows no text that can be copied, so offer to
+      // read it from the screen instead of leaving a dead end. This is the only
+      // path where the snip runs on its own, and it runs only because every
+      // text strategy already failed.
+      if (offerSnipOnFailure && hwnd != 0) {
+        _offerSnipAfterCapture = true;
+      }
       return;
     }
 
@@ -280,9 +392,124 @@ class AiViewState extends State<AiView> implements KeyboardNavigableView {
     });
   }
 
+  /// Set when the last capture read nothing, so the shell can offer step 4
+  /// **after** it has shown the window.
+  ///
+  /// Opening the overlay from inside `captureOnly` meant the picker only
+  /// appeared once the text chain had finished focusing the target and fishing
+  /// through it, which takes seconds. By then the user had moved on, so the
+  /// picker described a window they were no longer in — and, because the chain
+  /// *focuses the target*, that window was on top of Typecraft anyway.
+  bool _offerSnipAfterCapture = false;
+
   /// Whether the current screenshot should be attached as an image.
   bool get _sendScreenshotAsImage =>
       _sendImageOverride ?? widget.settings.aiScreenshotAsImage;
+
+  /// Reads the target application from the screen, on the user's terms.
+  /// Reads part of the target window with OCR.
+  ///
+  /// This is step 4, the manual fallback for windows that expose no copyable
+  /// text. It is intentionally small: the window is captured with the same code
+  /// the screenshot attachment uses, the resulting picture is shown in a normal
+  /// dialog, the user drags a rectangle over it, and the crop is OCR'd.
+  ///
+  /// Earlier revisions captured the desktop, resized Typecraft to a full-screen
+  /// window, froze the screen and drew the picture in an overlay. All of that
+  /// failed on a real desktop while the plain window screenshot kept working, so
+  /// it was removed rather than repaired: the snip now uses only proven parts.
+  Future<void> _snip({bool targetMayBeBehindThisWindow = false}) async {
+    final hwnd = widget.targetHwnd ?? InputSimulator.getActiveWindow();
+    if (hwnd == 0) {
+      setState(() => _status =
+          'No target window. Switch to the app you want to read first.');
+      return;
+    }
+
+    // Typecraft hides for the capture itself.
+    //
+    // `PrintWindow` would make this unnecessary: the window draws itself, so
+    // whatever is in front of it cannot appear in the picture. But the GDI
+    // fallback *does* copy the screen where the window sits, and this panel is
+    // exactly there, in the bottom-right corner. Hiding for the length of one
+    // capture covers both paths, and the hide is short enough that the window
+    // comes back before the dialog opens — the user sees the picker, not an
+    // empty desktop.
+    final wasVisible = await windowManager.isVisible();
+    if (wasVisible) {
+      await windowManager.hide();
+      // One frame for the compositor: a capture started in the same tick can
+      // still see the panel.
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+    }
+    SnipResult? result;
+    try {
+      if (!mounted) return;
+      result = await SnipService.snip(
+        context,
+        hwnd: hwnd,
+        title: widget.targetTitle,
+        enlargeWindow: widget.enlargeWindow,
+        restoreWindow: widget.restoreWindow,
+      );
+    } finally {
+      if (wasVisible && mounted) await windowManager.show();
+    }
+
+    if (!mounted) return;
+    _applySnip(result);
+  }
+
+  /// Puts a snip into the Source, or explains why there is nothing to put.
+  ///
+  /// A cropped snip **replaces** the read of the window, because that is what
+  /// the user asked for by cropping: the area they picked is the subject.
+  void _applySnip(SnipResult? snip) {
+    if (!mounted) return;
+    if (snip == null) {
+      setState(() => _status = 'Snip cancelled.');
+      return;
+    }
+
+    _screenshot = snip.pngBytes;
+    // A snip is already exactly the pixels the user picked, so sending the
+    // image adds nothing and costs a vision request; the OCR text is the point.
+    _sendImageOverride = false;
+
+    if (snip.isEmpty) {
+      // Nothing was read, so the picture is the only source left to send.
+      setState(() {
+        _ocrAcknowledged = false;
+        _sendImageOverride = true;
+        _status = 'No text found in the snip (OCR read nothing). The image '
+            'is attached so the model can look at it.';
+      });
+      return;
+    }
+
+    _setSourceText(mergeScreenshotText(_sourceText, snip.text));
+    setState(() {
+      _status = 'Read ${snip.text.length} characters from the snip. '
+          'Check the text and tick the box before you run a task.';
+      _rephrasedText = null;
+    });
+  }
+  /// Marker that precedes text read from an image.
+  ///
+  /// Public so the Run gate and the tests can look for it without duplicating
+  /// the string. OCR is lossy (`/`, `@`, `l` vs `1`), so this text must be
+  /// reviewed before it is sent, not silently trusted.
+  static const String ocrMarker =
+      '--- TEXT READ FROM THE SCREENSHOT (may contain OCR mistakes) ---';
+
+  /// Whether [source] contains text read from an image that the user has not
+  /// yet confirmed.
+  @visibleForTesting
+  static bool hasUnconfirmedOcr(String? source, {required bool acknowledged}) {
+    if (source == null) return false;
+    if (acknowledged) return false;
+    return source.contains(ocrMarker);
+  }
 
   /// Joins the captured selection and the text read from the screenshot.
   ///
@@ -300,9 +527,7 @@ class AiViewState extends State<AiView> implements KeyboardNavigableView {
     final needle = ocr.toLowerCase().replaceAll(RegExp(r'\s+'), ' ');
     if (haystack.contains(needle)) return source;
 
-    return '$source\n\n'
-        '--- TEXT READ FROM THE SCREENSHOT (may contain OCR mistakes) ---\n'
-        '$ocr';
+    return '$source\n\n$ocrMarker\n$ocr';
   }
 
   /// Asks the LLM to perform [task] on the source text (and screenshot).
@@ -320,6 +545,16 @@ class AiViewState extends State<AiView> implements KeyboardNavigableView {
     if (source.isEmpty && attachments.isEmpty) {
       setState(() =>
           _status = 'Nothing to send. Capture or type text first.');
+      return;
+    }
+    // OCR text is a guess: it drops symbols and confuses l/1 and O/0. Sending
+    // it unreviewed produces confident answers built on a plausible decoy, so
+    // the user confirms it first. Typing in the box clears the marker, which
+    // is the natural way to acknowledge a small correction.
+    if (hasUnconfirmedOcr(source, acknowledged: _ocrAcknowledged)) {
+      setState(() => _status =
+          'The source contains text read from an image. Check it and tick '
+          '"I have checked this text" before sending.');
       return;
     }
     if (!widget.settings.hasLlmConfig) {
@@ -589,6 +824,7 @@ class AiViewState extends State<AiView> implements KeyboardNavigableView {
     setState(() {
       _rephrasedText = null;
       _screenshot = null;
+      _ocrHintPng = null;
       _sendImageOverride = null;
       _modeOverride = null;
       _status = null;
@@ -607,6 +843,9 @@ class AiViewState extends State<AiView> implements KeyboardNavigableView {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
+          _buildHeader(),
+          const SizedBox(height: 6),
+          const SizedBox(height: 8),
           _buildCaptureRow(),
           if (_isBusy) ...[
             const SizedBox(height: 10),
@@ -813,38 +1052,24 @@ class AiViewState extends State<AiView> implements KeyboardNavigableView {
     );
   }
 
-  /// Capture-mode chips plus the capture button.
+  /// The two ways to fill the Source, side by side.
   ///
-  /// The mode decides *what* is read from the focused window: the
-  /// highlighted text, or the whole document (Word via UI Automation, other
-  /// apps via select-all). It survives until the app restarts, so the last
-  /// choice is remembered in Settings.
+  /// They are different captures, not two settings of one:
+  ///
+  /// * **Read selected text** copies the text the application itself has
+  ///   highlighted. Cheap, exact, never touches the screen.
+  /// * **Read window** asks for the text first and falls back to the picture:
+  ///   it runs the whole strategy chain (UI Automation, Office, clipboard) and
+  ///   offers the snip when the window shows no copyable text at all
+  ///   (pictures, PDF viewers, remote desktops).
+  ///
+  /// "Read window" is the only read button in the application. The target bar
+  /// used to carry a second one with the same behaviour under the name "Read",
+  /// which made the user guess which of the two had the picture fallback.
   Widget _buildCaptureRow() {
-    final mode = _captureMode;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Row(
-          children: [
-            for (final option in CaptureMode.values) ...[
-              Expanded(
-                child: _ModeChip(
-                  label: switch (option) {
-                    CaptureMode.auto => 'Auto',
-                    CaptureMode.selection => 'Selection',
-                    CaptureMode.window => 'Whole window',
-                  },
-                  selected: option == mode,
-                  onTap: _isBusy
-                      ? null
-                      : () => setState(() => _modeOverride = option),
-                ),
-              ),
-              if (option != CaptureMode.values.last) const SizedBox(width: 6),
-            ],
-          ],
-        ),
-        const SizedBox(height: 8),
         Row(
           children: [
             Expanded(
@@ -859,10 +1084,9 @@ class AiViewState extends State<AiView> implements KeyboardNavigableView {
                 ),
                 onPressed: _isBusy ? null : () => _capture(),
                 icon: const Icon(Icons.content_paste_go, size: 16),
-                label: Text(
-                  mode == CaptureMode.selection
-                      ? 'Capture selection'
-                      : 'Capture window text',
+                label: const Text(
+                  'Read selected text',
+                  overflow: TextOverflow.ellipsis,
                 ),
               ),
             ),
@@ -881,20 +1105,35 @@ class AiViewState extends State<AiView> implements KeyboardNavigableView {
                 icon: const Icon(Icons.stop, size: 16),
                 label: const Text('Stop'),
               ),
+            ] else ...[
+              const SizedBox(width: 8),
+              OutlinedButton.icon(
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: const Color(0xFFCDD6F4),
+                  side: const BorderSide(color: Color(0xFFA6E3A1)),
+                  padding: const EdgeInsets.symmetric(
+                    vertical: 10,
+                    horizontal: 10,
+                  ),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                ),
+                onPressed: _readWindow,
+                icon: const Icon(Icons.download, size: 15),
+                label: const Text(
+                  'Read window',
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
             ],
           ],
         ),
         const SizedBox(height: 4),
-        Text(
-          switch (mode) {
-            CaptureMode.auto => 'Reads the whole document when it can '
-                '(Word), otherwise the selected text, otherwise select-all.',
-            CaptureMode.selection => 'Copies only the text you highlighted. '
-                'Nothing is typed into the window.',
-            CaptureMode.window => 'Selects everything (Ctrl+A) and copies it, '
-                'so the whole document is used — also beyond the fold.',
-          },
-          style: const TextStyle(color: Color(0xFF585B70), fontSize: 9),
+        const Text(
+          'Read window takes the text; if the window has none, it reads the '
+          'picture instead.',
+          style: TextStyle(color: Color(0xFF585B70), fontSize: 9),
         ),
         const SizedBox(height: 2),
         // Long results go back into the target either way; the user needs to
@@ -905,6 +1144,49 @@ class AiViewState extends State<AiView> implements KeyboardNavigableView {
               ? 'Long results (>3 000 chars): pasted. Change in Settings.'
               : 'Long results (>3 000 chars): typed character by character.',
           style: const TextStyle(color: Color(0xFF6C7086), fontSize: 9),
+        ),
+      ],
+    );
+  }
+
+  /// Header row: the panel title on the left, the window-size toggle on the
+  /// right.
+  ///
+  /// The 360 px panel is right for pasting a password and wrong for reading OCR
+  /// text or checking an image before paying for a vision request, so the AI tab
+  /// can borrow more of the screen. The choice lasts only for the session: the
+  /// small panel is the expected shape on the next start.
+  Widget _buildHeader() {
+    final maximised = widget.maximised;
+    return Row(
+      children: [
+        const Expanded(
+          child: Text(
+            'AI',
+            style: TextStyle(
+              color: Color(0xFF89B4FA),
+              fontSize: 10,
+              fontWeight: FontWeight.bold,
+              letterSpacing: 1,
+            ),
+          ),
+        ),
+        Tooltip(
+          message: maximised ? 'Back to the small panel' : 'Use more of the screen',
+          child: InkWell(
+            onTap: widget.onMaximisedChanged == null
+                ? null
+                : () => widget.onMaximisedChanged!(!maximised),
+            borderRadius: BorderRadius.circular(4),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+              child: Icon(
+                maximised ? Icons.close_fullscreen : Icons.open_in_full,
+                size: 13,
+                color: const Color(0xFFA6ADC8),
+              ),
+            ),
+          ),
         ),
       ],
     );
@@ -1035,7 +1317,14 @@ class AiViewState extends State<AiView> implements KeyboardNavigableView {
           controller: _sourceController,
           minLines: 3,
           maxLines: 8,
-          onChanged: (value) => _sourceText = value,
+          onChanged: (value) => setState(() {
+            _sourceText = value;
+            // Deleting the marker is a correction, not an unconfirmed read: the
+            // OCR block is gone from the text, so there is nothing left to
+            // acknowledge. Clearing the tick here made the checkbox spring back
+            // to empty one frame after the user ticked it, so Run stayed
+            // blocked unless the marker was deleted by hand first.
+          }),
           style: const TextStyle(color: Color(0xFFCDD6F4), fontSize: 11),
           decoration: InputDecoration(
             hintText: 'Capture a selection, or type/paste text here.',
@@ -1054,6 +1343,41 @@ class AiViewState extends State<AiView> implements KeyboardNavigableView {
               borderRadius: BorderRadius.circular(8),
               borderSide: const BorderSide(color: Color(0xFF89B4FA)),
             ),
+          ),
+        ),
+        if ((_sourceText ?? '').contains(ocrMarker)) ...[
+          const SizedBox(height: 6),
+          _buildOcrAcknowledgement(),
+        ],
+      ],
+    );
+  }
+
+  /// Checkbox that unlocks Run for text read from an image.
+  ///
+  /// Shown only while the source still carries [ocrMarker]. Deleting the
+  /// marker (or the OCR block under it) is an equally valid acknowledgement
+  /// and hides this row, which is why the tick is not a setting: it applies to
+  /// this text and no other.
+  Widget _buildOcrAcknowledgement() {
+    return Row(
+      children: [
+        SizedBox(
+          height: 24,
+          width: 24,
+          child: Checkbox(
+            value: _ocrAcknowledged,
+            materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            visualDensity: VisualDensity.compact,
+            onChanged: (value) =>
+                setState(() => _ocrAcknowledged = value ?? false),
+          ),
+        ),
+        const SizedBox(width: 4),
+        const Expanded(
+          child: Text(
+            "I've checked this text — OCR can misread / @ 0 O l 1",
+            style: TextStyle(color: Color(0xFFF9E2AF), fontSize: 10),
           ),
         ),
       ],
@@ -1078,7 +1402,10 @@ class AiViewState extends State<AiView> implements KeyboardNavigableView {
                     ? null
                     : (value) => setState(() {
                           _includeScreenshot = value ?? false;
-                          if (!canScreenshot) _screenshot = null;
+                          if (!canScreenshot) {
+                            _screenshot = null;
+                            _ocrHintPng = null;
+                          }
                         }),
               ),
             ),
@@ -1089,7 +1416,10 @@ class AiViewState extends State<AiView> implements KeyboardNavigableView {
                     ? null
                     : () => setState(() {
                           _includeScreenshot = !canScreenshot;
-                          if (!_includeScreenshot) _screenshot = null;
+                          if (!_includeScreenshot) {
+                            _screenshot = null;
+                            _ocrHintPng = null;
+                          }
                         }),
                 child: const Text(
                   'Attach a screenshot of the selected area',
@@ -1143,33 +1473,172 @@ class AiViewState extends State<AiView> implements KeyboardNavigableView {
   }
 
   Widget _buildScreenshotPreview() {
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(8),
-      child: Stack(
-        children: [
-          Container(
-            constraints: const BoxConstraints(maxHeight: 110),
-            width: double.infinity,
-            color: const Color(0xFF181825),
-            child: Image.memory(
-              _screenshot!,
-              fit: BoxFit.contain,
-              alignment: Alignment.topCenter,
-            ),
-          ),
-          Positioned(
-            right: 2,
-            top: 2,
-            child: InkWell(
-              onTap: () => setState(() => _screenshot = null),
-              child: const CircleAvatar(
-                radius: 9,
-                backgroundColor: Color(0xCC1E1E2E),
-                child: Icon(Icons.close, size: 11, color: Color(0xFFCDD6F4)),
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        ClipRRect(
+          borderRadius: BorderRadius.circular(8),
+          child: Stack(
+            children: [
+              // Clicking the preview opens the image at full size: the one
+              // reliable way to confirm exactly what a vision request will send
+              // before spending it.
+              Tooltip(
+                message: 'Click to view full size',
+                child: InkWell(
+                  onTap: _showScreenshotFullSize,
+                  child: Container(
+                    width: double.infinity,
+                    color: const Color(0xFF181825),
+                    // Sized from the *image's* aspect ratio, not the panel's.
+                    // A full-width box with `maxHeight` lets a 16:9 screenshot
+                    // fill the width and overflow — Image.memory centres and
+                    // shrinks it, which cut off the bottom half and made it look
+                    // as if only the top had been captured.
+                    child: _ScreenshotPreviewImage(
+                      bytes: _screenshot!,
+                      maxHeight: 110,
+                    ),
+                  ),
+                ),
               ),
+              Positioned(
+                right: 2,
+                top: 2,
+                child: InkWell(
+                  onTap: () => setState(() {
+                    _screenshot = null;
+                    _ocrHintPng = null;
+                  }),
+                  child: const CircleAvatar(
+                    radius: 9,
+                    backgroundColor: Color(0xCC1E1E2E),
+                    child: Icon(Icons.close, size: 11, color: Color(0xFFCDD6F4)),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 4),
+        InkWell(
+          onTap: _showScreenshotFullSize,
+          child: Text(
+            _sendScreenshotAsImage
+                ? 'The image will be sent to the model — click to check it'
+                : 'The image will NOT be sent (OCR text only) — click to check',
+            style: TextStyle(
+              color: _sendScreenshotAsImage
+                  ? const Color(0xFFA6E3A1)
+                  : const Color(0xFF9399B2),
+              fontSize: 9,
             ),
           ),
-        ],
+        ),
+      ],
+    );
+  }
+
+  /// Shows the attached screenshot at full size.
+  ///
+  /// The viewer must not be bounded by Typecraft's 360 px panel: proving that
+  /// the text in the image is legible is the whole point, and a 110 px preview
+  /// cannot do it. It opens in the app's own window, zoomable.
+  ///
+  /// Deliberately in-app instead of handing the file to Windows Photos:
+  /// launching another process would steal focus from the target window (and
+  /// fail outright where external apps are blocked, as under Citrix), while
+  /// the question being answered — "is this what will be sent?" — needs only
+  /// the picture and its fate.
+  Future<void> _showScreenshotFullSize() async {
+    final image = _screenshot;
+    if (image == null) return;
+
+    final size = await readPngSize(image);
+    if (size == null || size.width <= 0 || size.height <= 0) return;
+
+    // The viewer is worth nothing at 360 px wide, so the window is enlarged for
+    // it and put back afterwards — the same treatment the snip picker gets.
+    await widget.enlargeWindow?.call();
+    ViewerResult? result;
+    try {
+      if (!mounted) return;
+      result = await _presentScreenshotViewer(
+        context,
+        image,
+        size.width,
+        size.height,
+      );
+    } finally {
+      await widget.restoreWindow?.call();
+    }
+    if (result?.region == null) return;
+    await _applyViewerCrop(image, result!.region!);
+  }
+
+  /// Crops the attached picture and re-reads the area the user kept.
+  ///
+  /// This exists so a wrong or too-wide attachment does not mean going back to
+  /// the window: capture, focus and Ctrl+A all happen again otherwise, and the
+  /// window may have moved or changed by then. The crop is local, instant, and
+  /// gives exactly the pixels that were picked.
+  ///
+  /// The Source is **replaced**, not appended: a crop is a narrower question
+  /// about the same picture, so two readings side by side would contradict each
+  /// other in the prompt.
+  Future<void> _applyViewerCrop(
+    Uint8List original,
+    math.Rectangle<int> region,
+  ) async {
+    final crop = ScreenCaptureService.cropPng(original, null, region);
+    if (crop == null) {
+      setState(() => _status = 'Could not crop the picture.');
+      return;
+    }
+    setState(() {
+      _screenshot = crop.pngBytes;
+      _ocrHintPng = crop.pngBytes;
+      _status = 'Reading text from the cropped picture...';
+    });
+
+    final text = (await OcrService.readText(crop.pngBytes) ?? '').trim();
+    if (!mounted) return;
+
+    if (text.isEmpty) {
+      // The picture is still the crop the user chose, so keep it and say so.
+      setState(() {
+        _ocrAcknowledged = false;
+        _status = 'Cropped to ${crop.width} × ${crop.height} px. No text was '
+            'read from it, so the source was left unchanged.';
+      });
+      return;
+    }
+
+    _setSourceText(text);
+    setState(() {
+      _status = 'Cropped to ${crop.width} × ${crop.height} px and read '
+          '${text.length} characters. Check the text and tick the box before '
+          'you run a task.';
+      _rephrasedText = null;
+    });
+  }
+
+  /// Draws the zoomable viewer and the sentence that says what will be sent.
+  Future<ViewerResult?> _presentScreenshotViewer(
+    BuildContext hostContext,
+    Uint8List image,
+    int width,
+    int height,
+  ) {
+    return showDialog<ViewerResult>(
+      context: hostContext,
+      barrierColor: Colors.black,
+      useSafeArea: false,
+      builder: (context) => ScreenshotViewer(
+        image: image,
+        imageWidth: width,
+        imageHeight: height,
+        willSend: _sendScreenshotAsImage,
       ),
     );
   }
@@ -1181,44 +1650,109 @@ class AiViewState extends State<AiView> implements KeyboardNavigableView {
   Future<bool> typePassword() async => false;
 }
 
-/// Small pill used to pick the capture mode.
-class _ModeChip extends StatelessWidget {
-  final String label;
-  final bool selected;
-  final VoidCallback? onTap;
+/// Shows a screenshot in a box that fits [maxHeight], keeping its shape.
+///
+/// The size has to come from the decoded image, and decoding a PNG on the UI
+/// thread to ask for it would block the panel, so this uses the header Flutter
+/// can read without decoding: `ImageDescriptor` parses the header only.
+class _ScreenshotPreviewImage extends StatefulWidget {
+  final Uint8List bytes;
+  final double maxHeight;
 
-  const _ModeChip({
-    required this.label,
-    required this.selected,
-    this.onTap,
+  const _ScreenshotPreviewImage({
+    required this.bytes,
+    required this.maxHeight,
   });
 
   @override
+  State<_ScreenshotPreviewImage> createState() =>
+      _ScreenshotPreviewImageState();
+}
+
+class _ScreenshotPreviewImageState extends State<_ScreenshotPreviewImage> {
+  Size? _size;
+
+  @override
+  void initState() {
+    super.initState();
+    _readSize();
+  }
+
+  @override
+  void didUpdateWidget(_ScreenshotPreviewImage old) {
+    super.didUpdateWidget(old);
+    if (!identical(old.bytes, widget.bytes)) {
+      _size = null;
+      _readSize();
+    }
+  }
+
+  Future<void> _readSize() async {
+    final bytes = widget.bytes;
+    try {
+      final buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
+      final descriptor = await ui.ImageDescriptor.encoded(buffer);
+      final size = Size(
+        descriptor.width.toDouble(),
+        descriptor.height.toDouble(),
+      );
+      descriptor.dispose();
+      buffer.dispose();
+      if (!mounted) return;
+      setState(() => _size = size);
+    } catch (e) {
+      debugPrint('[AiView] could not read the screenshot size: $e');
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
-    return InkWell(
-      onTap: onTap,
-      borderRadius: BorderRadius.circular(6),
-      child: Container(
-        padding: const EdgeInsets.symmetric(vertical: 6),
-        alignment: Alignment.center,
-        decoration: BoxDecoration(
-          color: selected ? const Color(0xFF313244) : const Color(0xFF181825),
-          borderRadius: BorderRadius.circular(6),
-          border: Border.all(
-            color: selected ? const Color(0xFF89B4FA) : const Color(0xFF45475A),
-          ),
-        ),
-        child: Text(
-          label,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: TextStyle(
-            fontSize: 10,
-            color: selected ? const Color(0xFF89B4FA) : const Color(0xFFA6ADC8),
-            fontWeight: selected ? FontWeight.bold : FontWeight.normal,
-          ),
-        ),
-      ),
+    final size = _size;
+    if (size == null) {
+      // One frame while the header is parsed.
+      return SizedBox(height: widget.maxHeight);
+    }
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final box = screenshotBox(
+          image: size,
+          availableWidth: constraints.maxWidth.isFinite
+              ? constraints.maxWidth
+              : size.width,
+          maxHeight: widget.maxHeight,
+        );
+        return SizedBox(
+          width: box.width,
+          height: box.height,
+          child: Image.memory(widget.bytes, fit: BoxFit.contain),
+        );
+      },
     );
   }
+}
+
+/// Largest box of [image]'s shape that fits [availableWidth] × [maxHeight].
+///
+/// Pure so the arithmetic is testable: getting it wrong crops the preview,
+/// which once made a complete capture look like only its top half.
+Size screenshotBox({
+  required Size image,
+  required double availableWidth,
+  required double maxHeight,
+}) {
+  if (image.width <= 0 || image.height <= 0) {
+    return Size(availableWidth, maxHeight);
+  }
+  if (availableWidth <= 0) return const Size(0, 0);
+  final scale = math.min(
+    availableWidth / image.width,
+    maxHeight / image.height,
+  );
+  final width = image.width * scale;
+  final height = image.height * scale;
+  // Never ask for more than the image has: a tiny icon stays tiny.
+  return Size(
+    math.min(width, image.width),
+    math.min(height, image.height),
+  );
 }

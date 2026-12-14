@@ -81,9 +81,7 @@ class TextExtractor {
     // Try the current selection first.
     final selected = await _copyText(hwnd, token);
     if (token?.isCancelled ?? false) return null;
-    if (selected != null && selected.isNotEmpty && selected != originalText) {
-      return selected;
-    }
+    if (isCopyResultValid(originalText, selected)) return selected;
 
     // Fall back to selecting all visible text.
     InputSimulator.focusWindow(hwnd);
@@ -96,9 +94,7 @@ class TextExtractor {
 
     final allText = await _copyText(hwnd, token);
     if (token?.isCancelled ?? false) return null;
-    if (allText != null && allText.isNotEmpty && allText != originalText) {
-      return allText;
-    }
+    if (isCopyResultValid(originalText, allText)) return allText;
 
     return null;
   }
@@ -125,9 +121,7 @@ class TextExtractor {
 
     final allText = await _copyText(hwnd, token);
     if (token?.isCancelled ?? false) return null;
-    if (allText == null || allText.isEmpty || allText == originalText) {
-      return null;
-    }
+    if (!isCopyResultValid(originalText, allText)) return null;
     return allText;
   }
 
@@ -145,9 +139,7 @@ class TextExtractor {
 
     final selected = await _copyText(hwnd, token);
     if (token?.isCancelled ?? false) return null;
-    if (selected == null || selected.isEmpty || selected == originalText) {
-      return null;
-    }
+    if (!isCopyResultValid(originalText, selected)) return null;
     return selected;
   }
 
@@ -157,6 +149,24 @@ class TextExtractor {
     if (token?.isCancelled ?? false) return null;
 
     return _sendKeys(hwnd, InputSimulator.copyViaShortcut, token);
+  }
+
+  /// Whether a copy produced new text, or simply left the clipboard alone.
+  ///
+  /// This is the "Action Blocked" guard. When a window refuses `Ctrl+C` it
+  /// usually puts up a notice, or does nothing at all; neither changes the
+  /// clipboard. Treating the *previous* clipboard contents as the window's
+  /// text — or worse, capturing the refusal dialog as the picture — is how a
+  /// read returns a confident answer about the wrong thing. No change means
+  /// "this strategy failed", so the chain moves on to the picture.
+  ///
+  /// An empty clipboard counts as "nothing was copied" whatever arrives after
+  /// it: a window that copies whitespace has nothing worth reading.
+  @visibleForTesting
+  static bool isCopyResultValid(String? before, String? after) {
+    if (after == null) return false;
+    if (after.trim().isEmpty) return false;
+    return before == null || after != before;
   }
 
   /// Sends one clipboard shortcut.
@@ -277,6 +287,11 @@ Start-Sleep -Milliseconds 150
 
   /// Reads plain text from the clipboard, giving up instead of waiting
   /// forever when another process holds the clipboard open.
+  ///
+  /// `null` is returned only when the clipboard channel itself failed. An
+  /// empty clipboard is a meaningful answer (`''`), because the copy steps
+  /// decide whether a `Ctrl+C` changed anything by comparing what is there
+  /// before and after it.
   static Future<String?> _readClipboard() async {
     try {
       final data = await Clipboard.getData(Clipboard.kTextPlain)

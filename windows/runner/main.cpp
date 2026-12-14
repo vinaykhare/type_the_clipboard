@@ -7,6 +7,21 @@
 
 int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
                       _In_ wchar_t *command_line, _In_ int show_command) {
+  // Screen coordinates and GDI copies must agree.
+  //
+  // The runner's manifest asks for PerMonitorV2, but that is ignored when the
+  // process was started by something that already set an awareness context --
+  // and it is never applied if the manifest is not embedded. Measured on a
+  // scaled desktop: unaware `GetSystemMetrics` reported 2560x1440 while the
+  // framebuffer was 3840x2160, so every window rectangle was 67% of the pixels
+  // that were actually copied underneath it. Screenshots then showed the wrong
+  // area of the wrong window.
+  //
+  // Setting it here, before any window exists, makes the whole process
+  // consistent: one coordinate space for GetWindowRect, GetSystemMetrics,
+  // BitBlt and Flutter's own device pixel ratio.
+  ::SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
   // Attach to console when present (e.g., 'flutter run') or create a
   // new console when running with a debugger.
   if (!::AttachConsole(ATTACH_PARENT_PROCESS) && ::IsDebuggerPresent()) {
