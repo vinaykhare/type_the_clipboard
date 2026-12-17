@@ -93,23 +93,35 @@ you are told — nothing is typed anywhere else, and the app stays usable.
 
 ## Installation
 
-### Option A — use a prebuilt release
+### Option A - download a release
 
-1. Copy the entire `Release` build folder somewhere permanent, for example:
+1. Download the latest zip from
+   **[Releases](https://github.com/vinaykhare/type_the_clipboard/releases/latest)**.
+
+2. Unzip it somewhere permanent, for example:
 
    ```
    C:\Apps\winapp\Typecraft\
    ```
 
-   > **Copy the whole folder, not just the `.exe`.** The app needs
+   > **Unzip the whole folder, not just the `.exe`.** The app needs
    > `flutter_windows.dll`, `keepass_flutter_native.dll`, the plugin DLLs, and the
-   > `data\` folder next to the executable. Copying only `typecraft.exe`
+   > `data\` folder next to the executable. Running `typecraft.exe` on its own
    > will not start.
 
-2. Run `typecraft.exe`.
+3. Run `typecraft.exe`.
+
+> **Windows may warn about the publisher.** The build is not code-signed, so the
+> first time Windows SmartScreen will say it is from an unknown publisher. Choose
+> **More info** then **Run anyway**. (A copy that reached your machine by other
+> means - copied from a build folder, for instance - does not show this prompt,
+> because Windows only attaches that warning to files downloaded from the web.)
 
 The window starts hidden. Look for the tray icon, then press **`Ctrl + Shift +
 Space`** to show it.
+
+Your LLM key and TOTP secret go in **Settings**. The app ships with placeholder
+defaults so a fresh install starts clean; the Settings override them.
 
 ### Requirements
 
