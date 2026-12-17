@@ -14,19 +14,18 @@ void main() async {
   ScreenCaptureService.ensureDpiAware();
   await windowManager.ensureInitialized();
   await hotKeyManager.unregisterAll();
-  // `.env` is a **developer** convenience and is deliberately not bundled:
-  // a Flutter asset is compiled into the app, so shipping one shipped every
-  // secret in it (TOTP seed, LLM key, MSAuth secret, MobilePASS PIN) to whoever
-  // downloaded the build. A released app starts with empty Settings and the
-  // user fills them in; `SettingsService._env` already falls back to '' when
-  // nothing was loaded.
+  // `.env` is bundled as a Flutter asset and only ever holds **placeholder**
+  // defaults (a fresh install starts with something usable). Because an asset
+  // is compiled into the app, a real secret must never be put there: real
+  // values live in Settings, which override these. `test/no_bundled_secrets_test`
+  // fails if a non-placeholder value appears.
   //
-  // Nothing in the app requires it: `KeyNotFoundException` is the normal case
-  // for a downloaded build.
+  // The catch stays so a build without the asset — a stripped package, or a
+  // test that did not load one — still starts rather than throwing here.
   try {
     await dotenv.load();
   } on Object catch (e) {
-    debugPrint('[main] no bundled .env (expected in a release build): $e');
+    debugPrint('[main] no bundled .env to load: $e');
   }
 
   final settings = await SettingsService.getInstance();

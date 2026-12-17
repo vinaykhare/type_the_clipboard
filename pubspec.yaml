@@ -75,10 +75,11 @@ flutter:
   # To add assets to your application, add an assets section, like this:
   assets:
     - assets/app_icon.ico
-  # NEVER add `.env` here. A Flutter asset is compiled into the app, so adding it
-  # shipped the TOTP seed, the LLM API key, the MSAuth secret and the MobilePASS
-  # PIN inside every build — including one handed to a stranger. It is git-ignored
-  # for the repository's sake; that did nothing for the binary.
+    # `.env` is bundled so a fresh install has usable defaults. An asset is
+    # compiled into the app, so **this file must never hold a real secret**:
+    # it is committed and it travels inside every build. Real values belong in
+    # the app's Settings, which override these. Keep the placeholders here.
+    - .env
   #   - images/a_dot_ham.jpeg
 
   # An image asset can refer to one or more resolution-specific "variants", see
