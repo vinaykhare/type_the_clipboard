@@ -118,3 +118,45 @@ jobs:
             RELEASE_NOTES.txt
           if-no-files-found: error
           retention-days: 30
+
+  # A tag is what makes a download permanent.
+  #
+  # An artefact (above) is only for people signed in to this repository and it
+  # expires after 30 days. A **Release** is a public page with a stable link
+  # that anyone can download from without an account:
+  #   https://github.com/vinaykhare/type_the_clipboard/releases/latest
+  # This job runs only for `v*` tags, and only after `windows` has passed, so a
+  # release can never be cut from a build that did not pass.
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: windows
+    runs-on: ubuntu-latest
+    permissions:
+      # `contents: write` is needed to create the Release. It is scoped to this
+      # job only: the build job above keeps read-only access.
+      contents: write
+    steps:
+      - name: Download the built zip
+        uses: actions/download-artifact@v4
+        with:
+          name: typecraft-windows-x64
+
+      - name: Create the GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          # `gh` is preinstalled on GitHub-hosted runners and is the simplest
+          # way to create a Release with an attached asset. GITHUB_TOKEN is
+          # provided automatically; no repository secret has to be added.
+          gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Typecraft $TAG" \
+            --notes-file RELEASE_NOTES.txt \
+            typecraft-windows-x64-*.zip
+
+      - name: Where to download
+        run: |
+          echo "Download: https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          cat RELEASE_NOTES.txt >> "$GITHUB_STEP_SUMMARY"
