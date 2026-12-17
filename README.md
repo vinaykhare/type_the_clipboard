@@ -266,10 +266,6 @@ and **ranked by relevance**:
 | 60 | The entry URL contains your query |
 | 20–25 | A shared word, or the username appears in the title |
 
-This means a window titled `Enclave - NetScaler AAA` sorts the `NetScaler` entry
-to the top, rather than an unrelated `NetCracker` entry that merely shares the
-token "net".
-
 #### Actions
 
 Every row has four always-visible buttons plus a **⋮** menu:
