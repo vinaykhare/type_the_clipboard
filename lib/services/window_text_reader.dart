@@ -162,10 +162,30 @@ class WindowTextReader {
     }
 
     // 1. UI Automation — free and complete, when the app supports it.
+    //
+    // **Selection first.** The user highlights text and presses the hotkey
+    // expecting *that* text. The whole-document `TextPattern` below always
+    // succeeds on Word, so it used to win and return the whole document — the
+    // selection was never consulted. `GetSelection()` on the same document
+    // element is the honest answer when something is highlighted; only when
+    // nothing is selected does `auto` fall through to the whole document.
+    // `window` mode keeps the whole document by design.
     if (_automationProcesses.contains(process)) {
-      final text = await automationText(hwnd, token: token);
-      if (text != null && text.trim().isNotEmpty) {
-        return _cap(text, WindowReadMethod.automation);
+      // One PowerShell round trip answers both questions: is anything
+      // highlighted, and if not what is the whole document. Two separate
+      // spawns would cost an extra second on every capture.
+      final read = await automationRead(
+        hwnd,
+        token: token,
+        preferSelection: mode != CaptureMode.window,
+      );
+      if (read != null && read.text.trim().isNotEmpty) {
+        return _cap(
+          read.text,
+          read.wasSelection
+              ? WindowReadMethod.selection
+              : WindowReadMethod.automation,
+        );
       }
     }
 
@@ -208,17 +228,20 @@ class WindowTextReader {
     );
   }
 
-  /// Whole-document text via UI Automation, or `null`.
-  ///
-  /// The `TextPattern` lives on a **descendant** Document element (Word's body
-  /// is a `_WwG` child of the `OpusApp` window), never on the window itself —
-  /// which is why querying the window handle directly always failed.
-  static Future<String?> automationText(
+  /// Result of one UI Automation read of a document: the text, and whether it
+  /// came from the user's selection rather than the whole document.
+  static Future<({String text, bool wasSelection})?> automationRead(
     int hwnd, {
     CaptureToken? token,
+    bool preferSelection = true,
   }) async {
     if (!Platform.isWindows || hwnd == 0) return null;
-    final script = buildAutomationScript(hwnd);
+    // A pure UIA probe: selection when preferSelection is true and something
+    // is highlighted, otherwise the whole document body. One process, one
+    // walk of the tree.
+    final script = preferSelection
+        ? buildAutomationScript(hwnd, preferSelection: true)
+        : buildAutomationScript(hwnd);
     try {
       final result = await Process.run(
         'powershell',
@@ -240,8 +263,19 @@ class WindowTextReader {
         return null;
       }
       if (token?.isCancelled ?? false) return null;
-      final text = result.stdout.toString();
-      return text.trim().isEmpty ? null : text;
+      final raw = result.stdout.toString();
+      // The script prefixes a marker so the Dart side knows whether the text
+      // is the user's selection or the whole document body.
+      if (raw.startsWith(selectionMarker)) {
+        return (
+          text: raw.substring(selectionMarker.length),
+          wasSelection: true,
+        );
+      }
+      if (raw.startsWith(wholeMarker)) {
+        return (text: raw.substring(wholeMarker.length), wasSelection: false);
+      }
+      return (text: raw, wasSelection: false);
     } catch (e) {
       debugPrint('[WindowTextReader] UIA read failed: $e');
       return null;
@@ -332,9 +366,30 @@ class WindowTextReader {
     }
   }
 
+  /// Marker the PowerShell script prepends when the text is the user's
+  /// selection, so [automationRead] can tell it apart from the whole body.
+  static const String selectionMarker = '__SELECTION__';
+  static const String wholeMarker = '__WHOLE__';
+
   /// PowerShell that reads the document element of [hwnd] with `TextPattern`.
+  ///
+  /// With [preferSelection] the current selection is returned (prefixed with
+  /// [selectionMarker]) when anything is highlighted; otherwise the whole
+  /// document body is returned (prefixed with [wholeMarker] in that mode).
   @visibleForTesting
-  static String buildAutomationScript(int hwnd) {
+  static String buildAutomationScript(int hwnd, {bool preferSelection = false}) {
+    final body = preferSelection
+        ? '''
+\$sel = \$pattern.GetSelection()
+\$out = New-Object System.Text.StringBuilder
+foreach (\$r in \$sel) { [void]\$out.Append(\$r.GetText(-1)) }
+if (\$out.Length -gt 0 -and \$out.ToString().Trim().Length -gt 0) {
+  [Console]::Out.Write("$selectionMarker" + \$out.ToString())
+  exit 0
+}
+[Console]::Out.Write("$wholeMarker" + \$pattern.DocumentRange.GetText(-1))
+'''
+        : '[Console]::Out.Write(\$pattern.DocumentRange.GetText(-1))';
     return '''
 \$ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient
@@ -348,7 +403,7 @@ if (\$null -eq \$el) { exit 4 }
 if (\$null -eq \$doc) { exit 5 }
 \$pattern = \$null
 if (-not \$doc.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]\$pattern)) { exit 6 }
-[Console]::Out.Write(\$pattern.DocumentRange.GetText(-1))
+$body
 ''';
   }
 

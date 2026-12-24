@@ -141,7 +141,7 @@ class _EntryFormDialogState extends State<_EntryFormDialog> {
     _urlController = TextEditingController(text: entry?.url ?? '');
     _notesController = TextEditingController(text: entry?.notes ?? '');
     _autoTypeController = TextEditingController(
-      text: entry?.entry.getField(keepassAutoTypeKey) ?? '',
+      text: entry?.entry?.getField(keepassAutoTypeKey) ?? '',
     );
     _groupUuid = widget.initialGroupUuid ??
         entry?.groupUuid ??
@@ -170,7 +170,7 @@ class _EntryFormDialogState extends State<_EntryFormDialog> {
         notes: _notesController.text,
         groupUuid: _groupUuid,
         autoType: _autoTypeController.text.trim(),
-        originalAutoType: widget.entry?.entry.getField(keepassAutoTypeKey),
+        originalAutoType: widget.entry?.entry?.getField(keepassAutoTypeKey),
       ),
     );
   }

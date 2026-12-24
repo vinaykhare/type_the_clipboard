@@ -45,31 +45,65 @@ class SnipService {
     String? title,
     Future<void> Function()? enlargeWindow,
     Future<void> Function()? restoreWindow,
+    Future<void> Function()? hideWindow,
+    Future<void> Function()? showWindow,
   }) async {
     if (!Platform.isWindows || hwnd == 0) return null;
 
-    // Always capture the **whole** window here, never the caller's
-    // prompt-sized screenshot.
+    // Hide THIS panel for the one capture, and restore it straight after.
     //
-    // `captureSelectionOrWindow` caps the picture at 720 px, which is right for
-    // a model attachment and is half of a maximised window. Reusing that capped
-    // picture is what showed 30 of 64 lines in the picker, for every
-    // application: the snip exists to read what the attachment left out.
-    final shot = await ScreenCaptureService.captureWindow(hwnd);
+    // `ScreenCaptureService.captureWindow` uses `PrintWindow` (the window draws
+    // itself), but the GDI `BitBlt` fallback copies the screen where the target
+    // sits -- and this panel is always in the bottom-right corner, on top of
+    // it. Hiding for just the capture is enough; the old code hid for the whole
+    // snip including the crop dialog, so the picker could open while the app
+    // sat hidden in the tray.
+    //
+    // The hide must never be left behind: a `finally` restores it whether the
+    // capture worked, failed or threw.
+    final canHide = hideWindow != null && showWindow != null;
+    if (canHide) {
+      await hideWindow();
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+    }
+
+    ScreenCapture? captured;
+    String wholeText = '';
+    try {
+      // Always capture the **whole** window here, never the caller's
+      // prompt-sized screenshot.
+      //
+      // `captureSelectionOrWindow` caps the picture at 720 px, which is right
+      // for a model attachment and is half of a maximised window. Reusing that
+      // capped picture is what showed 30 of 64 lines in the picker, for every
+      // application: the snip exists to read what the attachment left out.
+      captured = await ScreenCaptureService.captureWindow(hwnd);
+      if (captured != null && captured.pngBytes.isNotEmpty) {
+        debugPrint('[Snip] captured ${captured.width}x${captured.height} '
+            '${captured.pngBytes.length} bytes via '
+            '${ScreenCaptureService.lastWindowMethod}');
+
+        // Read before asking anything. This is what makes the crop optional:
+        // by the time the dialog opens there is already text to show.
+        wholeText = await OcrService.readText(captured.pngBytes) ?? '';
+        debugPrint('[Snip] read ${wholeText.length} characters from the '
+            'window');
+      }
+    } finally {
+      // Put the panel back before the dialog opens: the hide was only for the
+      // capture, and the picker has to appear on a visible, focused window.
+      if (canHide) await showWindow();
+    }
+    final shot = captured;
     if (shot == null || shot.pngBytes.isEmpty) {
       debugPrint('[Snip] could not capture window $hwnd');
       return null;
     }
-    debugPrint('[Snip] captured ${shot.width}x${shot.height} '
-        '${shot.pngBytes.length} bytes via '
-        '${ScreenCaptureService.lastWindowMethod}');
-
-    // Read before asking anything. This is what makes the crop optional: by
-    // the time the dialog opens there is already text to show.
-    final wholeText = await OcrService.readText(shot.pngBytes) ?? '';
-    debugPrint('[Snip] read ${wholeText.length} characters from the window');
 
     if (!context.mounted) return null;
+    // The read chain focuses the target; bring the panel back to the front so
+    // the dialog asking for a drag is what the user sees.
+    await showWindow?.call();
     await enlargeWindow?.call();
     if (!context.mounted) {
       await restoreWindow?.call();

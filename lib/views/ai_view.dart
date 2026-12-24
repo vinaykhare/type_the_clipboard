@@ -216,8 +216,16 @@ class AiViewState extends State<AiView> implements KeyboardNavigableView {
   ///
   /// When no text can be read at all, the snip is offered (step 4).
   Future<void> captureOnly(int hwnd) async {
+    // The hotkey path (`_showClipboardOrCaptureSelection`) shows this panel
+    // while the read is still running, so the user sees what is happening.
+    // The first `setState` inside `_captureCore` is where that starts; this
+    // call is deliberately not hidden behind a modal.
     await _captureCore(CaptureMode.auto, hwnd, offerSnipOnFailure: true);
   }
+
+  /// Whether a capture is currently running. The shell reads this to decide
+  /// whether a hotkey press still has a visible "Reading the window…" state.
+  bool get isCapturing => _isBusy;
 
   /// Takes the choice that starts step 4, skipping the text capture.
   ///
@@ -297,7 +305,8 @@ class AiViewState extends State<AiView> implements KeyboardNavigableView {
       _captureToken = token;
       _status = mode == CaptureMode.selection
           ? 'Copying the selected text...'
-          : 'Reading the window...';
+          : 'Reading the window... this can take a few seconds '
+              '(Ctrl+C on the target, then done).';
       _rephrasedText = null;
     });
 
@@ -342,6 +351,9 @@ class AiViewState extends State<AiView> implements KeyboardNavigableView {
       ocrText = await OcrService.readText(_ocrHintPng ?? _screenshot!);
     }
 
+    if (mounted) {
+      setState(() => _status = 'Reading the window text...');
+    }
     final read = await WindowTextReader.read(hwnd, token: token, mode: mode);
     _captureToken = null;
 
@@ -425,38 +437,39 @@ class AiViewState extends State<AiView> implements KeyboardNavigableView {
           'No target window. Switch to the app you want to read first.');
       return;
     }
-
-    // Typecraft hides for the capture itself.
+    // ---------------------------------------------------------------------
+    // Deliberately NOT hiding the window here.
     //
-    // `PrintWindow` would make this unnecessary: the window draws itself, so
-    // whatever is in front of it cannot appear in the picture. But the GDI
-    // fallback *does* copy the screen where the window sits, and this panel is
-    // exactly there, in the bottom-right corner. Hiding for the length of one
-    // capture covers both paths, and the hide is short enough that the window
-    // comes back before the dialog opens — the user sees the picker, not an
-    // empty desktop.
-    final wasVisible = await windowManager.isVisible();
-    if (wasVisible) {
-      await windowManager.hide();
-      // One frame for the compositor: a capture started in the same tick can
-      // still see the panel.
-      await Future<void>.delayed(const Duration(milliseconds: 120));
-    }
-    SnipResult? result;
-    try {
-      if (!mounted) return;
-      result = await SnipService.snip(
-        context,
-        hwnd: hwnd,
-        title: widget.targetTitle,
-        enlargeWindow: widget.enlargeWindow,
-        restoreWindow: widget.restoreWindow,
-      );
-    } finally {
-      if (wasVisible && mounted) await windowManager.show();
-    }
+    // `SnipService.snip` now does its OWN short hide (`hideWindow`), only for
+    // the one whole-window capture where the GDI fallback would otherwise
+    // photograph this panel (bottom-right) instead of the target. The old
+    // code hid the window for the WHOLE snip -- including the crop dialog --
+    // and showed it again only in `finally` after the user had answered. In a
+    // hotkey path the window could be behind the target at that point, so it
+    // stayed behind (or appeared to "minimize to tray") while the picker sat
+    // there; then opening the app showed the picker waiting. One hide, in the
+    // one place that needs it, and the picker is never opened on a hidden
+    // window.
+    // ---------------------------------------------------------------------
+    final result = await SnipService.snip(
+      context,
+      hwnd: hwnd,
+      title: widget.targetTitle,
+      enlargeWindow: widget.enlargeWindow,
+      restoreWindow: widget.restoreWindow,
+      hideWindow: windowManager.hide,
+      showWindow: () async {
+        if (!mounted) return;
+        await windowManager.show();
+        await windowManager.focus();
+      },
+    );
 
     if (!mounted) return;
+    // The crop dialog was answered; make sure the panel is what the user
+    // lands on, whichever window the read chain may have focused.
+    await windowManager.show();
+    await windowManager.focus();
     _applySnip(result);
   }
 
@@ -848,8 +861,8 @@ class AiViewState extends State<AiView> implements KeyboardNavigableView {
           const SizedBox(height: 8),
           _buildCaptureRow(),
           if (_isBusy) ...[
-            const SizedBox(height: 10),
-            const LinearProgressIndicator(minHeight: 2),
+            const SizedBox(height: 8),
+            _buildBusyBanner(),
           ],
           const SizedBox(height: 10),
           _buildSourceEditor(),
@@ -1047,6 +1060,69 @@ class AiViewState extends State<AiView> implements KeyboardNavigableView {
                 ),
             ],
           ),
+        ],
+      ),
+    );
+  }
+
+  /// Progress banner that sits where the eye lands after the hotkey.
+  ///
+  /// The status line at the bottom of the view was below the fold on the
+  /// 360×520 panel, so a long read looked like the app had ignored the
+  /// hotkey. This mirrors [_status] at the top, with the progress bar and a
+  /// Stop button, for as long as a capture or request is running.
+  Widget _buildBusyBanner() {
+    final capturing = _captureToken != null;
+    return Container(
+      padding: const EdgeInsets.fromLTRB(10, 8, 6, 8),
+      decoration: BoxDecoration(
+        color: const Color(0xFF181825),
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: const Color(0xFF89B4FA)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              const SizedBox(
+                width: 12,
+                height: 12,
+                child: CircularProgressIndicator(strokeWidth: 1.6),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  _status ?? (capturing ? 'Reading the window...' : 'Working...'),
+                  style: const TextStyle(
+                    color: Color(0xFFCDD6F4),
+                    fontSize: 10,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+              ),
+              TextButton(
+                style: TextButton.styleFrom(
+                  foregroundColor: const Color(0xFFE78284),
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  minimumSize: const Size(0, 24),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                onPressed: _stop,
+                child: const Text('Stop', style: TextStyle(fontSize: 10)),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          const LinearProgressIndicator(minHeight: 2),
+          if (capturing) ...[
+            const SizedBox(height: 6),
+            const Text(
+              'Reading text from the target window. Apps that only copy via '
+              'the clipboard take a few seconds. You can press Stop.',
+              style: TextStyle(color: Color(0xFF9399B2), fontSize: 9),
+            ),
+          ],
         ],
       ),
     );

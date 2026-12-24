@@ -17,7 +17,9 @@ import 'package:type_the_clipboard/views/entry_form_dialog.dart'
 /// a list that was rendered while the database was open would crash the whole
 /// UI on the next rebuild. The password is kept in memory for Auto-Type.
 class KeePassEntryRef {
-  final Entry entry;
+  /// Native handle for this entry. `null` only for refs built by tests
+  /// (pure matching never needs to read through it).
+  final Entry? entry;
   final String groupUuid;
   final String groupName;
 
@@ -88,6 +90,40 @@ class ImportSummary {
     }
     if (renamed > 0) parts.add('$renamed renamed to avoid title clashes');
     return '${parts.join(', ')} (group "$groupName").';
+  }
+}
+
+/// Which entries a bulk password update should touch.
+enum BulkMatchMode {
+  /// Every entry whose `UserName` equals the given value.
+  username,
+
+  /// Every entry whose `Password` equals the given value.
+  password,
+
+  /// Only the entries the user ticked in the list.
+  selected,
+}
+
+/// What a bulk password update changed. Used for the "N updated" message.
+class BulkPasswordResult {
+  /// Entries whose password was actually rewritten.
+  final int updated;
+
+  /// Entries that matched but already carried the new password.
+  final int alreadyCurrent;
+
+  const BulkPasswordResult({
+    required this.updated,
+    required this.alreadyCurrent,
+  });
+
+  String get label {
+    final parts = <String>['$updated updated'];
+    if (alreadyCurrent > 0) {
+      parts.add('$alreadyCurrent already had this password');
+    }
+    return '${parts.join(', ')}.';
   }
 }
 
@@ -310,11 +346,14 @@ class KeePassService {
   /// a custom attribute (which is what the entry form writes) keeps the two
   /// in sync, and the group default covers the "inherited" case.
   Future<String> autoTypeSequenceFor(KeePassEntryRef ref) async {
-    final entryField = (ref.entry.getField(keepassAutoTypeKey) ?? '').trim();
-    if (entryField.isNotEmpty) return entryField;
+    final entry = ref.entry;
+    if (entry != null) {
+      final entryField = (entry.getField(keepassAutoTypeKey) ?? '').trim();
+      if (entryField.isNotEmpty) return entryField;
 
-    final fromEntryData = _customDataSequence(ref.entry);
-    if (fromEntryData != null) return fromEntryData;
+      final fromEntryData = _customDataSequence(entry);
+      if (fromEntryData != null) return fromEntryData;
+    }
 
     final fromGroup = await _groupSequence(ref.groupUuid);
     if (fromGroup != null) return fromGroup;
@@ -413,6 +452,88 @@ class KeePassService {
     if (db == null) throw StateError('KeePass database is not open.');
     final entry = Entry(db, entryUuid);
     _writeFields(entry, fields);
+  }
+
+  /// Which of [entries] a bulk password update would change, given the
+  /// match mode, the value to match on, and the new password.
+  ///
+  /// A pure function of the loaded refs, so the dialog can preview exactly the
+  /// set [bulkUpdatePassword] will write. Entries that already carry
+  /// [newPassword] are excluded here and counted as "already current".
+  static List<KeePassEntryRef> matchingForBulk(
+    List<KeePassEntryRef> entries, {
+    required BulkMatchMode mode,
+    required String matchValue,
+    required String newPassword,
+    Set<String>? selectedUuids,
+  }) {
+    if (newPassword.isEmpty) return const [];
+    switch (mode) {
+      case BulkMatchMode.username:
+        return entries
+            .where((e) =>
+                e.username == matchValue && e.password != newPassword)
+            .toList();
+      case BulkMatchMode.password:
+        return entries
+            .where((e) => e.password == matchValue && e.password != newPassword)
+            .toList();
+      case BulkMatchMode.selected:
+        final uuids = selectedUuids ?? const <String>{};
+        return entries
+            .where((e) => uuids.contains(e.uuid) && e.password != newPassword)
+            .toList();
+    }
+  }
+
+  /// Rewrites `Password` to [newPassword] on every entry matched by
+  /// [mode]/[matchValue], saves the database once and returns the counts.
+  ///
+  /// Matching is an **exact** comparison (no case folding), so usernames like
+  /// `svc-api` and `SVC-API` are not silently merged. The field is written as
+  /// protected, exactly like the add/edit form does.
+  Future<BulkPasswordResult> bulkUpdatePassword({
+    required BulkMatchMode mode,
+    required String matchValue,
+    required String newPassword,
+    Set<String>? selectedUuids,
+  }) async {
+    if (newPassword.isEmpty) {
+      throw ArgumentError('The new password must not be empty.');
+    }
+    final db = await open();
+    if (db == null) throw StateError('KeePass database is not open.');
+
+    final all = await allEntries();
+    final targets = matchingForBulk(
+      all,
+      mode: mode,
+      matchValue: matchValue,
+      newPassword: newPassword,
+      selectedUuids: selectedUuids,
+    );
+
+    for (final ref in targets) {
+      _writeFields(Entry(db, ref.uuid), {'Password': newPassword});
+    }
+    if (targets.isNotEmpty) await save();
+
+    // Everything the mode matched that was not rewritten already carried the
+    // new password. Selected entries have no match value of their own, so
+    // every one of them is either updated or already current.
+    final matched = switch (mode) {
+      BulkMatchMode.username =>
+        all.where((e) => e.username == matchValue).toList(),
+      BulkMatchMode.password =>
+        all.where((e) => e.password == matchValue).toList(),
+      BulkMatchMode.selected => all
+          .where((e) => (selectedUuids ?? const <String>{}).contains(e.uuid))
+          .toList(),
+    };
+    return BulkPasswordResult(
+      updated: targets.length,
+      alreadyCurrent: matched.length - targets.length,
+    );
   }
 
   /// Deletes an entry (moves it to the recycle bin when enabled).

@@ -7,6 +7,7 @@ import 'package:type_the_clipboard/input_simulator.dart';
 import 'package:type_the_clipboard/services/auto_type_executor.dart';
 import 'package:type_the_clipboard/services/keepass_service.dart';
 import 'package:type_the_clipboard/services/settings_service.dart';
+import 'package:type_the_clipboard/views/bulk_password_dialog.dart';
 import 'package:type_the_clipboard/views/entry_form_dialog.dart';
 
 /// Shows KeePass entries that match the active window title and lets the user
@@ -46,6 +47,12 @@ class CredentialsViewState extends State<CredentialsView>
 
   /// When true the list ignores the window match and covers the whole database.
   bool _searchAll = false;
+
+  /// Entries ticked for a "Selected entries" bulk password update.
+  ///
+  /// Stored as UUIDs rather than list indices, so a reload or a filter change
+  /// cannot silently re-target the wrong rows.
+  final Set<String> _selectedUuids = {};
 
   @override
   void initState() {
@@ -347,6 +354,44 @@ class CredentialsViewState extends State<CredentialsView>
     }
   }
 
+  /// Opens the bulk password dialog pre-filled from the highlighted entry
+  /// (its username, or its current password) so the common case is two
+  /// clicks: "Bulk update…" then Apply.
+  Future<void> _bulkUpdatePassword() async {
+    final service = _service ??= KeePassService(widget.settings);
+    final visible = _visibleEntries;
+    final current = (_selectedIndex >= 0 && _selectedIndex < visible.length)
+        ? visible[_selectedIndex]
+        : null;
+    if (!mounted) return;
+    final all = _allEntries;
+    if (all.isEmpty) {
+      _showMessage('No KeePass entries to update.');
+      return;
+    }
+    final request = await showBulkPasswordDialog(
+      context,
+      allEntries: all,
+      selectedUuids: _selectedUuids,
+      initialMode: BulkMatchMode.username,
+      initialValue: current?.username ?? '',
+    );
+    if (request == null || !mounted) return;
+    try {
+      final result = await service.bulkUpdatePassword(
+        mode: request.mode,
+        matchValue: request.matchValue,
+        newPassword: request.newPassword,
+        selectedUuids: request.selectedUuids,
+      );
+      _selectedUuids.clear();
+      await _loadEntries();
+      if (mounted) _showMessage('Bulk update: ${result.label}');
+    } catch (e) {
+      if (mounted) await showKeepassError(context, e);
+    }
+  }
+
   Future<void> _deleteEntry(KeePassEntryRef ref) async {
     final confirmed = await showDeleteEntryDialog(
       context,
@@ -421,6 +466,22 @@ class CredentialsViewState extends State<CredentialsView>
                     fontWeight: FontWeight.bold,
                   ),
                 ),
+              ),
+              IconButton(
+                tooltip: _selectedUuids.isEmpty
+                    ? 'Bulk update passwords…'
+                    : 'Bulk update passwords… '
+                        '(${_selectedUuids.length} selected)',
+                icon: Icon(
+                  Icons.lock_reset,
+                  size: 16,
+                  color: _selectedUuids.isEmpty
+                      ? const Color(0xFFA6ADC8)
+                      : const Color(0xFFF9E2AF),
+                ),
+                constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                padding: EdgeInsets.zero,
+                onPressed: _bulkUpdatePassword,
               ),
               IconButton(
                 tooltip: 'Reload',
@@ -560,6 +621,7 @@ class CredentialsViewState extends State<CredentialsView>
               itemBuilder: (context, index) {
                 final ref = visible[index];
                 final isSelected = index == _selectedIndex;
+                final bulkTicked = _selectedUuids.contains(ref.uuid);
                 return InkWell(
                   onTap: () => setState(() => _selectedIndex = index),
                   onDoubleTap: () {
@@ -591,7 +653,38 @@ class CredentialsViewState extends State<CredentialsView>
                                   ? const Color(0xFF89B4FA)
                                   : const Color(0xFFA6ADC8),
                             ),
-                            const SizedBox(width: 8),
+                            // Tick for a "Selected entries" bulk password
+                            // update. Kept beside the navigation radio so
+                            // ticking a row never steals the highlight used
+                            // by Enter / u / p.
+                            Tooltip(
+                              message: bulkTicked
+                                  ? 'Untick for bulk update'
+                                  : 'Tick for bulk update',
+                              child: InkWell(
+                                onTap: () => setState(() {
+                                  if (bulkTicked) {
+                                    _selectedUuids.remove(ref.uuid);
+                                  } else {
+                                    _selectedUuids.add(ref.uuid);
+                                  }
+                                }),
+                                borderRadius: BorderRadius.circular(4),
+                                child: Padding(
+                                  padding: const EdgeInsets.all(2),
+                                  child: Icon(
+                                    bulkTicked
+                                        ? Icons.check_box
+                                        : Icons.check_box_outline_blank,
+                                    size: 14,
+                                    color: bulkTicked
+                                        ? const Color(0xFFF9E2AF)
+                                        : const Color(0xFF585B70),
+                                  ),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 6),
                             Expanded(
                               child: Column(
                                 crossAxisAlignment: CrossAxisAlignment.start,

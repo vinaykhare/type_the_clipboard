@@ -65,6 +65,22 @@ void main() {
       expect(script.contains('TextPattern'), isTrue);
       expect(script.contains('FromHandle([IntPtr][long]1234)'), isTrue);
     });
+
+    test('prefers the selection when asked', () {
+      // Word returns the whole document for DocumentRange, so the hotkey used
+      // to drop the user's highlight. The auto-mode script asks for
+      // GetSelection() first and only falls back to the whole body.
+      final script =
+          WindowTextReader.buildAutomationScript(1234, preferSelection: true);
+      expect(script.contains('GetSelection()'), isTrue);
+      expect(script.contains(WindowTextReader.selectionMarker), isTrue);
+      expect(script.contains(WindowTextReader.wholeMarker), isTrue);
+      expect(script.contains('DocumentRange.GetText(-1)'), isTrue);
+
+      // The plain form (whole document only) still asks for no selection.
+      final plain = WindowTextReader.buildAutomationScript(1234);
+      expect(plain.contains('GetSelection()'), isFalse);
+    });
   });
 
   group('buildOfficeProbeScript', () {

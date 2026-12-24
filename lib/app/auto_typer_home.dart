@@ -388,10 +388,16 @@ class _AutoTyperHomeState extends State<AutoTyperHome>
   /// Capture only — no task is run and nothing is typed into the target. The
   /// user picks the task, or asks a question, and presses Run themselves.
   ///
-  /// The window stays **hidden** while the capture runs: showing it first put
-  /// Typecraft's own panel over the bottom-right of the target, so every
-  /// screenshot photographed the app instead of the document. It is shown
-  /// once the read has finished.
+  /// The panel is shown **immediately**, before the read starts. It used to
+  /// stay hidden until the read finished, and the read runs the clipboard
+  /// fallback (Ctrl+C, then Ctrl+A + Ctrl+C) which takes several seconds on a
+  /// large window — so the user pressed the hotkey and saw nothing for the
+  /// whole time. The window is now visible with a "Reading the window..." status
+  /// and a Stop button, so the work is explained instead of looking ignored.
+  ///
+  /// The AI tab hides the window itself only for the parts that photograph it
+  /// (`_captureCore` for the screenshot, `_snip` for the picker), so showing
+  /// the panel early does not put it into any screenshot.
   Future<void> _showClipboardOrCaptureSelection() async {
     final hwnd = _target.handle;
 
@@ -400,17 +406,21 @@ class _AutoTyperHomeState extends State<AutoTyperHome>
       return;
     }
 
-    // Select the tab without showing the window, then read the target while
-    // it is still unobstructed.
-    setState(() {
-      _tabIndex = _aiTab;
-      _isExitDialogOpen = false;
-    });
-
+    // Show the panel on the AI tab first, so the user sees Typecraft and the
+    // "Reading the window..." status while the capture is still running.
     final state = _tabKeys[_aiTab].currentState as AiViewState?;
-    await state?.captureOnly(hwnd);
+    // Kick the capture off and let it paint its busy state in the same frame
+    // the window appears: awaiting `_showWindow` first would leave the panel
+    // up with an empty status until the first paint.
+    final read = state?.captureOnly(hwnd) ?? Future<void>.value();
 
     await _showWindow(_aiTab);
+    // Give the busy status one frame to paint before the read's own timers
+    // start, so a fast target does not flash an empty panel.
+    await WidgetsBinding.instance.endOfFrame;
+    await read;
+
+    if (!mounted) return;
 
     // Step 4, only after Typecraft is on screen. The user should see the app
     // and be asked what to read, not have a full-screen overlay appear while
